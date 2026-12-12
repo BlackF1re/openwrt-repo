@@ -5,6 +5,8 @@ on:
     paths:
       - 'packages/subs-check/**'
       - '.github/workflows/subs-check-experiment.yml'
+      - 'scripts/fetch-upstream.sh'
+      - 'scripts/check-feed.sh'
   workflow_dispatch:
 permissions:
   contents: read
