@@ -19,10 +19,10 @@ test "$(id -u subscheck)" = 999 && test "$(id -g subscheck)" = 999 ||
 	fail 'service UID and GID must be 999'
 
 if [ ! -e "$root" ]; then mkdir -m 0755 "$root"; fi
-test ! -L "$root" && test "$(stat -c '%u:%a' "$root")" = 0:755 ||
+test "$(find "$root" -maxdepth 0 -type d -user 0 -perm 0755 -print)" = "$root" ||
 	fail 'working directory must be owned by root with mode 0755'
 mkdir -p "$root/package"
-test ! -L "$root/package" && test "$(stat -c '%u' "$root/package")" = 0 ||
+test "$(find "$root/package" -maxdepth 0 -type d -user 0 -print)" = "$root/package" ||
 	fail 'package directory must be owned by root'
 chmod 0755 "$root/package"
 digest=$(cat "$payload/binary.sha256")
@@ -37,11 +37,12 @@ if ! printf '%s  %s\n' "$digest" "$binary" | sha256sum -c -s; then
 fi
 if [ ! -e "$state" ]; then
 	mkdir "$state" "$state/tmp" "$state/output"
-	key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+	key=$(hexdump -n 32 -ve '1/1 "%02x"' /dev/urandom)
+	test "${#key}" = 64 || fail 'could not generate an API key'
 	sed "s/__API_KEY__/$key/" "$payload/config.default" > "$state/config.yaml"
 	chown subscheck:subscheck "$state/config.yaml" "$state/tmp" "$state/output" "$state"
 fi
-test ! -L "$state" && test "$(stat -c '%u:%a' "$state")" = 999:700 ||
+test "$(find "$state" -maxdepth 0 -type d -user 999 -perm 0700 -print)" = "$state" ||
 	fail 'state must be private and owned by subscheck'
 
 grep -qw memory /sys/fs/cgroup/cgroup.controllers || fail 'memory controller is unavailable'
