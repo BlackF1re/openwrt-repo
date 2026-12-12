@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 umask 077
+: "${IPKG_INSTROOT:=}"
 . /lib/functions.sh
 if ! group_exists subscheck; then
 	! grep -Eq '^[^:]+:[^:]*:999:' /etc/group || exit 1
