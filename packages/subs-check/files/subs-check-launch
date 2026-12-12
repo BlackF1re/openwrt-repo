@@ -26,7 +26,7 @@ test "$(find "$root/package" -maxdepth 0 -type d -user 0 -print)" = "$root/packa
 	fail 'package directory must be owned by root'
 chmod 0755 "$root/package"
 digest=$(cat "$payload/binary.sha256")
-if ! printf '%s  %s\n' "$digest" "$binary" | sha256sum -c -s; then
+if [ ! -f "$binary" ] || ! printf '%s  %s\n' "$digest" "$binary" | sha256sum -c -s; then
 	pending=$(mktemp "$root/package/.binary.XXXXXX")
 	trap 'rm -f "$pending"' EXIT
 	gzip -dc "$payload/subs-check.gz" > "$pending"
@@ -47,17 +47,17 @@ test "$(find "$state" -maxdepth 0 -type d -user 999 -perm 0700 -print)" = "$stat
 
 grep -qw memory /sys/fs/cgroup/cgroup.controllers || fail 'memory controller is unavailable'
 grep -qw memory /sys/fs/cgroup/cgroup.subtree_control ||
-	printf '+memory\n' > /sys/fs/cgroup/cgroup.subtree_control
+	echo +memory > /sys/fs/cgroup/cgroup.subtree_control
 mkdir -p "$cgroup"
 test -e "$cgroup/memory.swap.max" || fail 'swap controller is unavailable'
-printf '100663296\n' > "$cgroup/memory.max"
-printf '0\n' > "$cgroup/memory.swap.max"
+echo 100663296 > "$cgroup/memory.max"
+echo 0 > "$cgroup/memory.swap.max"
 test "$(cat "$cgroup/memory.max")" = 100663296 &&
 test "$(cat "$cgroup/memory.swap.max")" = 0 || fail 'memory limits could not be verified'
 /usr/libexec/subs-check-guard
 
 cd "$root"
-printf '0\n' > "$cgroup/cgroup.procs"
+echo 0 > "$cgroup/cgroup.procs"
 exec env GOMEMLIMIT=64MiB GOGC=50 GOMAXPROCS=2 TMPDIR="$state/tmp" LOG_LEVEL=info \
 	nice -n 10 start-stop-daemon -S -c subscheck:subscheck -x /usr/libexec/subs-check-nnp -- \
 	"$binary" -f "$state/config.yaml"
