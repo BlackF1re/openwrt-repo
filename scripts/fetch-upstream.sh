@@ -23,7 +23,13 @@ release_json="$(curl -fsSL --retry 4 --retry-all-errors "${api_headers[@]}" \
 tag="$(jq -er '.tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<<"$release_json")" \
   || fail "upstream release tag is not a stable vMAJOR.MINOR.PATCH version"
 version="${tag#v}"
-expected_filename="beszel-agent-${version}-r1.apk"
+
+revision_pattern="^beszel-agent-[0-9]+\\.[0-9]+\\.[0-9]+-r(?<revision>[0-9]+)_${ARCHES[0]}\\.apk$"
+revision="$(jq -er --arg pattern "$revision_pattern" --arg prefix "beszel-agent-${version}-r" '
+  [.assets[].name | select(startswith($prefix)) | capture($pattern) | .revision | tonumber]
+  | max // empty
+' <<<"$release_json")" || fail "release $tag has no APK for ${ARCHES[0]}"
+expected_filename="beszel-agent-${version}-r${revision}.apk"
 
 if [[ "${FORCE:-false}" != "true" ]]; then
   current_tag="$(curl -fsSL --retry 2 --retry-all-errors "${FEED_BASE}UPSTREAM_VERSION" 2>/dev/null || true)"
@@ -56,7 +62,7 @@ rm -rf dist
 mkdir -p dist
 
 for arch in "${ARCHES[@]}"; do
-  asset_name="beszel-agent-${version}-r1_${arch}.apk"
+  asset_name="${expected_filename%.apk}_${arch}.apk"
   asset="$(jq -ce --arg name "$asset_name" '.assets[] | select(.name == $name)' <<<"$release_json")" \
     || fail "release $tag has no asset $asset_name"
 

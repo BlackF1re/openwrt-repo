@@ -9,7 +9,13 @@ tag="$(cat "$dist_dir/UPSTREAM_VERSION")"
   exit 1
 }
 version="${tag#v}"
-expected="beszel-agent-${version}-r1.apk"
+shopt -s nullglob
+beszel=("$dist_dir/aarch64_cortex-a53/beszel-agent-$version-r"*.apk)
+if [[ ${#beszel[@]} -ne 1 || ! "${beszel[0]}" =~ -r[0-9]+\.apk$ ]]; then
+  echo "Expected one valid Beszel APK for $tag." >&2
+  exit 1
+fi
+expected=${beszel[0]##*/}
 
 case "${OWFEED_CHECK_PINNED_KEY:-true}" in
   true)
@@ -41,7 +47,6 @@ for arch in aarch64_cortex-a53 mipsel_24kc; do
     exit 1
   }
 
-  shopt -s nullglob
   keyring=("$package_dir"/blackf1re-openwrt-keyring-*.apk)
   [[ ${#keyring[@]} -eq 1 && -s "${keyring[0]}" ]] || {
     echo "Expected one non-empty signing keyring for $arch." >&2
