@@ -5,7 +5,7 @@ bin="$(realpath "$1")"
 out="$(realpath -m "$2")"
 key="$(realpath "$3")"
 tag="$(<"$here/VERSION")"
-version="$tag-r0"
+version="$tag-${SUBS_CHECK_APK_RELEASE:-r0}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -23,11 +23,11 @@ sha256sum "$bin" | cut -d ' ' -f 1 > "$work/root/usr/share/subs-check/binary.sha
 docker run --rm --platform linux/amd64 \
   -v "$work/root:/package:ro" -v "$here/files:/scripts:ro" \
   -v "$out:/out" -v "$key:/key.pem:ro" \
-  alpine:3.23 sh -euc '
-    chown_cmd() { cp -a /package/. /staging/; chown -R 0:0 /staging; }
+  alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 sh -euc '
     mkdir /staging /keys
-    chown_cmd
-    apk mkpkg --info name:subs-check --info "version:$1" --info arch:mipsel \
+    cp -a /package/. /staging/
+    chown -R 0:0 /staging
+    apk mkpkg --info name:subs-check --info "version:$1" --info arch:mipsel_24kc \
       --info "description:VPN subscription checker for the OpenWrt MikroTik hEX" \
       --info "license:GPL-3.0-or-later" --info "depends:ca-bundle curl firewall4" \
       --script post-install:/scripts/post-install --script post-upgrade:/scripts/post-upgrade \
