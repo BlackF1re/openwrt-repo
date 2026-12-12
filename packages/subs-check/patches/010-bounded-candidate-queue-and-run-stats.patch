@@ -1,0 +1,984 @@
+diff --git a/app/app.go b/app/app.go
+index a726894..1fb00a3 100644
+--- a/app/app.go
++++ b/app/app.go
+@@ -206,32 +206,33 @@ func (app *App) triggerCheck() {
+ 	defer app.checking.Store(false)
+ 
+ 	run := save.BeginRun()
+-	nodeCount, err := app.checkProxies()
++	run.Stats = &check.RoundStats{}
++	nodeCount, err := app.checkProxies(run.Stats)
+ 	run.Finish(nodeCount, err)
+ 	if err != nil {
+ 		slog.Error("Проверка завершилась ошибкой", "error", err)
+ 	}
+ 
+-	// 检测完成后显示下次检查时间
++	// Проверка завершена后显示下次检查时间
+ 	if app.ticker != nil {
+ 		// 使用间隔时间模式
+ 		app.ticker.Reset(time.Duration(app.interval) * time.Minute)
+ 		nextCheck := time.Now().Add(time.Duration(app.interval) * time.Minute)
+-		slog.Info(fmt.Sprintf("下次检查时间: %s", nextCheck.Format("2006-01-02 15:04:05")))
++		slog.Info(fmt.Sprintf("Следующая проверка в %s", nextCheck.Format("2006-01-02 15:04:05")))
+ 	} else if app.cron != nil {
+ 		// 使用cron模式
+ 		entries := app.cron.Entries()
+ 		if len(entries) > 0 {
+ 			nextTime := entries[0].Next
+-			slog.Info(fmt.Sprintf("下次检查时间: %s", nextTime.Format("2006-01-02 15:04:05")))
++			slog.Info(fmt.Sprintf("Следующая проверка в %s", nextTime.Format("2006-01-02 15:04:05")))
+ 		}
+ 	}
+ 	debug.FreeOSMemory()
+ }
+ 
+ // checkProxies 执行代理检测
+-func (app *App) checkProxies() (int, error) {
+-	slog.Info("开始准备检测代理", "进度展示", config.GlobalConfig.PrintProgress)
++func (app *App) checkProxies(stats *check.RoundStats) (int, error) {
++	slog.Info("Подготовка к проверке узлов", "progress", config.GlobalConfig.PrintProgress)
+ 
+ 	// 加载历史可用节点到待测队列
+ 	if config.GlobalConfig.KeepDays > 0 {
+@@ -240,11 +241,11 @@ func (app *App) checkProxies() (int, error) {
+ 		}
+ 	}
+ 
+-	results, err := check.Check()
++	results, err := check.Check(stats)
+ 	if err != nil {
+-		return 0, fmt.Errorf("检测代理失败: %w", err)
++		return 0, fmt.Errorf("проверка узлов: %w", err)
+ 	}
+-	slog.Info("检测完成")
++	slog.Info("Проверка завершена")
+ 	if err := save.SaveConfig(results); err != nil {
+ 		return 0, err
+ 	}
+diff --git a/app/templates/admin.html b/app/templates/admin.html
+index 6559061..a614be3 100644
+--- a/app/templates/admin.html
++++ b/app/templates/admin.html
+@@ -349,6 +349,10 @@
+                         <div id="progressBarTotal" class="progress-bar progress-bar-total" role="progressbar" style="width: 0%"></div>
+                     </div>
+                 </div>
++                <details id="runStats" class="px-3 pb-2" hidden>
++                    <summary>Статистика последней проверки</summary>
++                    <pre id="runStatsText" class="mt-2 mb-0 text-wrap"></pre>
++                </details>
+             </section>
+ 
+             <section class="panel">
+@@ -840,6 +844,44 @@
+             dom.statusText.textContent = text;
+         }
+ 
++        function updateRunStats(last) {
++            const details = document.getElementById('runStats');
++            const stats = last?.stats;
++            details.hidden = !stats || !last.finishedAt;
++            if (details.hidden) return;
++
++            const elapsed = Math.max(0, (new Date(last.finishedAt) - new Date(last.startedAt)) / 1000);
++            const failures = {
++                dns: 'DNS', timeout: 'тайм-аут', connection_refused: 'соединение отклонено',
++                connection_reset: 'соединение сброшено', eof: 'соединение закрыто',
++                http_status: 'неожиданный статус HTTP', tls: 'ошибка TLS',
++                connection: 'ошибка соединения', invalid_config: 'некорректная конфигурация'
++            };
++            const lines = [
++                'Разобрано конфигураций: ' + stats.parsed,
++                'Уникальных конфигураций: ' + stats.unique,
++                'Время проверки: ' + Math.round(elapsed) + ' с'
++            ];
++            const protocols = Object.entries(stats.protocols || {}).sort();
++            if (protocols.length) {
++                lines.push('', 'Протоколы (доступны / проверены)');
++                for (const [protocol, data] of protocols) {
++                    lines.push(protocol + ' ' + data.alive + ' / ' + data.checked);
++                }
++            }
++            const reasons = Object.entries(stats.failures || {}).sort((a, b) => b[1] - a[1]);
++            if (reasons.length) {
++                lines.push('', 'Причины отказов');
++                for (const [reason, count] of reasons) lines.push((failures[reason] || reason) + ' ' + count);
++            }
++            const sources = Object.entries(stats.sources || {}).sort();
++            if (sources.length) {
++                lines.push('', 'Источники (рабочие / уникальные)');
++                for (const [source, data] of sources) lines.push(source + ' ' + data.usable + ' / ' + data.unique);
++            }
++            document.getElementById('runStatsText').textContent = lines.join('\n');
++        }
++
+         function updateStatus() {
+             fetch('/api/status', {
+                 headers: addApiKeyHeader()
+@@ -850,6 +892,7 @@
+             })
+             .then(data => {
+                 if (data) {
++                    updateRunStats(data.lastRun);
+                     if (data.checking) {
+                         setStatus('running', 'bi-arrow-repeat rotate-animation', 'Идёт проверка…');
+ 
+diff --git a/check/candidates.go b/check/candidates.go
+new file mode 100644
+index 0000000..4502e24
+--- /dev/null
++++ b/check/candidates.go
+@@ -0,0 +1,86 @@
++package check
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"os"
++
++	proxyutils "github.com/beck-8/subs-check/proxy"
++	"gopkg.in/yaml.v3"
++)
++
++const maxCandidateSpoolBytes = 128 << 20
++
++type candidateRecord struct {
++	offset int64
++	size   int
++}
++
++type candidateSpool struct {
++	file    *os.File
++	records []candidateRecord
++	totals  map[string]int
++	seen    proxyutils.ConfigSet
++	size    int64
++	total   int
++}
++
++func newCandidateSpool() (*candidateSpool, error) {
++	file, err := os.CreateTemp("", "subs-check-candidates-*")
++	if err != nil {
++		return nil, err
++	}
++	// On Unix the checker can keep using the descriptor without a directory
++	// entry. A forced shutdown then also releases the private candidate file.
++	_ = os.Remove(file.Name())
++	return &candidateSpool{
++		file: file, totals: make(map[string]int), seen: make(proxyutils.ConfigSet),
++	}, nil
++}
++
++func (s *candidateSpool) close() {
++	s.file.Close()
++	_ = os.Remove(s.file.Name())
++}
++
++func (s *candidateSpool) add(ctx context.Context, nodes []map[string]any) error {
++	s.total += len(nodes)
++	for _, node := range nodes {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		if !s.seen.Add(node) {
++			continue
++		}
++		data, err := yaml.Marshal(node)
++		if err != nil {
++			return errors.New("не удалось подготовить конфигурацию к проверке")
++		}
++		if s.size+int64(len(data)) > maxCandidateSpoolBytes {
++			return errors.New("очередь проверки превышает 128 МиБ")
++		}
++		if _, err := s.file.Write(data); err != nil {
++			return fmt.Errorf("не удалось записать очередь проверки: %w", err)
++		}
++		s.records = append(s.records, candidateRecord{offset: s.size, size: len(data)})
++		s.size += int64(len(data))
++		if source, ok := node["sub_url"].(string); ok {
++			s.totals[source]++
++		}
++	}
++	return nil
++}
++
++func (s *candidateSpool) read(index int) (map[string]any, error) {
++	record := s.records[index]
++	data := make([]byte, record.size)
++	if _, err := s.file.ReadAt(data, record.offset); err != nil {
++		return nil, fmt.Errorf("не удалось прочитать очередь проверки: %w", err)
++	}
++	var node map[string]any
++	if err := yaml.Unmarshal(data, &node); err != nil {
++		return nil, errors.New("не удалось разобрать запись из очереди проверки")
++	}
++	return node, nil
++}
+diff --git a/check/candidates_test.go b/check/candidates_test.go
+new file mode 100644
+index 0000000..90ec2de
+--- /dev/null
++++ b/check/candidates_test.go
+@@ -0,0 +1,47 @@
++package check
++
++import (
++	"context"
++	"testing"
++
++	proxyutils "github.com/beck-8/subs-check/proxy"
++)
++
++func TestCandidateSpoolPreservesIdentityAndOrder(t *testing.T) {
++	ctx := context.Background()
++	spool, err := newCandidateSpool()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer spool.close()
++
++	original := map[string]any{
++		"name": "one", "type": "vless", "server": "test.example", "port": 443,
++		"tls": true, "sub_url": "first",
++		"ws-opts": map[string]any{"headers": map[string]string{"User-Agent": "Mozilla/5.0"}},
++	}
++	duplicate := map[string]any{
++		"name": "two", "type": "vless", "server": "test.example", "port": 443,
++		"tls": true, "sub_url": "second",
++		"ws-opts": map[string]any{"headers": map[string]string{"User-Agent": "Mozilla/5.0"}},
++	}
++	distinct := map[string]any{"name": "three", "type": "ss", "server": "test.example", "port": 8443}
++	if err := spool.add(ctx, []map[string]any{original}); err != nil {
++		t.Fatal(err)
++	}
++	if err := spool.add(ctx, []map[string]any{duplicate, distinct}); err != nil {
++		t.Fatal(err)
++	}
++	if spool.total != 3 || len(spool.records) != 2 || spool.totals["first"] != 1 || spool.totals["second"] != 0 {
++		t.Fatalf("queue counts = %d/%d, sources = %v", spool.total, len(spool.records), spool.totals)
++	}
++	for i, want := range []map[string]any{original, distinct} {
++		got, err := spool.read(i)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got["name"] != want["name"] || got["port"] != want["port"] || proxyutils.ConfigID(got) != proxyutils.ConfigID(want) {
++			t.Errorf("queue record %d = %v, want %v", i, got, want)
++		}
++	}
++}
+diff --git a/check/check.go b/check/check.go
+index 9cdb845..d97f844 100644
+--- a/check/check.go
++++ b/check/check.go
+@@ -64,6 +64,7 @@ type aliveResult struct {
+ // UI and the web admin API can read them without plumbing through a pointer.
+ type ProxyChecker struct {
+ 	results    []Result
++	stats      *RoundStats
+ 	proxyCount int
+ 	progress   int32 // alive-stage done count; shared with showProgress
+ 	available  int32 // alive-stage pass count;  shared with showProgress
+@@ -174,7 +175,7 @@ func effectiveConcurrency(phaseConcurrency, fallback, itemCount int) int {
+ }
+ 
+ // Check 执行代理检测的主函数
+-func Check() ([]Result, error) {
++func Check(stats *RoundStats) ([]Result, error) {
+ 	probe, err := url.Parse(config.GlobalConfig.AliveTestUrl)
+ 	if err != nil || probe.Scheme != "https" || probe.Hostname() == "" || probe.User != nil {
+ 		return nil, fmt.Errorf("alive-test-url должен быть HTTPS-адресом без учётных данных")
+@@ -188,29 +189,29 @@ func Check() ([]Result, error) {
+ 
+ 	TotalBytes.Store(0)
+ 
+-	// keep-days 历史节点前置
+-	var proxies []map[string]any
+-	if len(config.GlobalProxies) > 0 {
+-		slog.Info(fmt.Sprintf("添加历史待测节点，数量: %d", len(config.GlobalProxies)))
+-		proxies = append(proxies, config.GlobalProxies...)
+-	}
+-	tmp, err := proxyutils.GetProxies()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer installPhaseCancel(cancel)()
++	spool, err := newCandidateSpool()
+ 	if err != nil {
+-		return nil, fmt.Errorf("获取节点失败: %w", err)
++		return nil, fmt.Errorf("не удалось создать очередь проверки: %w", err)
+ 	}
+-	proxies = append(proxies, tmp...)
+-	slog.Info(fmt.Sprintf("获取节点数量: %d", len(proxies)))
+-
+-	// 重置全局节点
+-	config.GlobalProxies = make([]map[string]any, 0)
+-
+-	proxies = proxyutils.DeduplicateProxies(proxies)
+-	slog.Info(fmt.Sprintf("去重后节点数量: %d", len(proxies)))
+-
+-	checker := &ProxyChecker{
+-		results: make([]Result, 0),
++	defer spool.close()
++	if err := spool.add(ctx, config.GlobalProxies); err != nil {
++		return nil, err
++	}
++	config.GlobalProxies = nil
++	if err := proxyutils.GetProxies(ctx, func(nodes []map[string]any) error {
++		return spool.add(ctx, nodes)
++	}); err != nil {
++		return nil, fmt.Errorf("не удалось загрузить узлы: %w", err)
+ 	}
+-	return checker.run(proxies)
++	spool.seen = nil
++	slog.Info("Подготовлена очередь проверки", "parsed", spool.total, "unique", len(spool.records))
++
++	stats.Parsed = spool.total
++	stats.Unique = len(spool.records)
++	checker := &ProxyChecker{stats: stats}
++	return checker.runCandidates(ctx, cancel, len(spool.records), spool.read, spool.totals)
+ }
+ 
+ // run drives the 4-stage pipeline: dispatch → alive → media+filter → speed → collect.
+@@ -218,6 +219,21 @@ func Check() ([]Result, error) {
+ // pipeline as soon as the collector has gathered N passing items; in-flight work
+ // is drained and un-dispatched items are discarded.
+ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, error) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer installPhaseCancel(cancel)()
++	totals := make(map[string]int)
++	for _, proxy := range proxies {
++		if source, ok := proxy["sub_url"].(string); ok {
++			totals[source]++
++		}
++	}
++	return pc.runCandidates(ctx, cancel, len(proxies), func(i int) (map[string]any, error) {
++		return proxies[i], nil
++	}, totals)
++}
++
++func (pc *ProxyChecker) runCandidates(ctx context.Context, cancel context.CancelFunc, total int,
++	read func(int) (map[string]any, error), totals map[string]int) ([]Result, error) {
+ 	if config.GlobalConfig.TotalSpeedLimit != 0 {
+ 		Bucket = ratelimit.NewBucketWithRate(float64(config.GlobalConfig.TotalSpeedLimit*1024*1024), int64(config.GlobalConfig.TotalSpeedLimit*1024*1024/10))
+ 	} else {
+@@ -240,7 +256,6 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, error) {
+ 	// request to fail (no host) and silently drop nearly all results.
+ 	speedTestURL := config.GlobalConfig.SpeedTestUrl
+ 	hasSpeedTest := speedTestURL != ""
+-	total := len(proxies)
+ 
+ 	aliveConcurrency := effectiveConcurrency(config.GlobalConfig.Concurrent, config.GlobalConfig.Concurrent, total)
+ 	mediaConcurrency := effectiveConcurrency(config.GlobalConfig.MediaConcurrent, config.GlobalConfig.Concurrent, total)
+@@ -259,11 +274,6 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, error) {
+ 		slog.Info(fmt.Sprintf("应用节点过滤规则，共 %d 个正则表达式", len(patterns)))
+ 	}
+ 
+-	// Whole-pipeline cancellation: collector pulls the trigger on SuccessLimit,
+-	// RequestCancel pulls it on external SIGHUP / HTTP force-close.
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer installPhaseCancel(cancel)()
+-
+ 	// Channels sized to each stage's concurrency to keep buffering bounded.
+ 	aliveIn := make(chan aliveTask, aliveConcurrency)
+ 	mediaIn := make(chan mediaEntry, mediaConcurrency)
+@@ -275,7 +285,10 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, error) {
+ 	}
+ 
+ 	// Dispatcher
+-	go pipelineDispatch(ctx, proxies, aliveIn)
++	dispatch := make(chan error, 1)
++	go func() {
++		dispatch <- pipelineDispatch(ctx, total, read, aliveIn)
++	}()
+ 
+ 	// Alive workers
+ 	aliveWg := pc.startAliveWorkers(ctx, aliveConcurrency, aliveIn, mediaIn)
+@@ -351,6 +364,9 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, error) {
+ 	}
+ 	Phase.Store(0)
+ 
++	if err := <-dispatch; err != nil {
++		return nil, err
++	}
+ 	if !limitHit && ctx.Err() != nil {
+ 		return nil, ctx.Err()
+ 	}
+@@ -364,7 +380,7 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, error) {
+ 	slog.Info(fmt.Sprintf("可用节点数量: %d", len(pc.results)))
+ 	slog.Info(fmt.Sprintf("测试总消耗流量: %.3fGB", float64(TotalBytes.Load())/1024/1024/1024))
+ 
+-	pc.checkSubscriptionSuccessRate(proxies)
++	pc.checkSubscriptionSuccessRate(totals)
+ 
+ 	return pc.results, nil
+ }
+@@ -405,10 +421,10 @@ type pipelineItem struct {
+ // window. Either way each task carries its original index, so the collector
+ // restores subscription order on output regardless of dispatch sequence.
+ // Closes out on exit and honours ctx cancellation.
+-func pipelineDispatch(ctx context.Context, proxies []map[string]any, out chan<- aliveTask) {
++func pipelineDispatch(ctx context.Context, total int, read func(int) (map[string]any, error), out chan<- aliveTask) error {
+ 	defer close(out)
+ 
+-	order := make([]int, len(proxies))
++	order := make([]int, total)
+ 	for i := range order {
+ 		order[i] = i
+ 	}
+@@ -417,12 +433,20 @@ func pipelineDispatch(ctx context.Context, proxies []map[string]any, out chan<-
+ 	}
+ 
+ 	for _, i := range order {
++		if ctx.Err() != nil {
++			return nil
++		}
++		node, err := read(i)
++		if err != nil {
++			return err
++		}
+ 		select {
+ 		case <-ctx.Done():
+-			return
+-		case out <- aliveTask{idx: i, proxy: proxies[i]}:
++			return nil
++		case out <- aliveTask{idx: i, proxy: node}:
+ 		}
+ 	}
++	return nil
+ }
+ 
+ // startAliveWorkers spawns n alive-check workers.
+@@ -547,6 +571,7 @@ func (pc *ProxyChecker) checkAlive(proxy map[string]any) *aliveResult {
+ 
+ 	httpClient := CreateClient(proxy)
+ 	if httpClient == nil {
++		pc.stats.recordProbe(proxy, "invalid_config")
+ 		return nil
+ 	}
+ 	defer httpClient.Close()
+@@ -557,14 +582,17 @@ func (pc *ProxyChecker) checkAlive(proxy map[string]any) *aliveResult {
+ 	started := time.Now()
+ 	alive, err := platform.CheckAlive(httpClient.Client)
+ 	if err != nil {
+-		slog.Debug("alive check failed", "type", proxy["type"], "reason", probeFailure(err))
++		reason := probeFailure(err)
++		pc.stats.recordProbe(proxy, reason)
++		slog.Debug("Не пройдена проверка доступности", "reason", reason)
+ 		return nil
+ 	}
+ 	if !alive {
+-		slog.Debug("alive check failed: non-2xx HTTP status", "type", proxy["type"])
++		pc.stats.recordProbe(proxy, "http_status")
+ 		return nil
+ 	}
+ 
++	pc.stats.recordProbe(proxy, "")
+ 	return &aliveResult{Proxy: proxy, Latency: time.Since(started)}
+ }
+ 
+@@ -748,20 +776,17 @@ func (pc *ProxyChecker) resetPhaseCounters(count int) {
+ }
+ 
+ // checkSubscriptionSuccessRate 检查订阅成功率并发出警告
+-func (pc *ProxyChecker) checkSubscriptionSuccessRate(allProxies []map[string]any) {
++func (pc *ProxyChecker) checkSubscriptionSuccessRate(totals map[string]int) {
+ 	// 统计每个订阅的节点总数和成功数
+ 	subStats := make(map[string]struct {
+ 		total   int
+ 		success int
+ 	})
+ 
+-	// 统计所有节点的订阅来源
+-	for _, proxy := range allProxies {
+-		if subUrl, ok := proxy["sub_url"].(string); ok {
+-			stats := subStats[subUrl]
+-			stats.total++
+-			subStats[subUrl] = stats
+-		}
++	for source, count := range totals {
++		stats := subStats[source]
++		stats.total = count
++		subStats[source] = stats
+ 	}
+ 
+ 	// 统计成功节点的订阅来源
+@@ -784,8 +809,13 @@ func (pc *ProxyChecker) checkSubscriptionSuccessRate(allProxies []map[string]any
+ 		}
+ 	}
+ 
+-	// 检查成功率并发出警告
++	if pc.stats != nil {
++		pc.stats.Sources = make(map[string]SourceCounts, len(subStats))
++	}
+ 	for subUrl, stats := range subStats {
++		if pc.stats != nil {
++			pc.stats.Sources[sourceID(subUrl)] = SourceCounts{Unique: stats.total, Usable: stats.success}
++		}
+ 		if stats.total > 0 {
+ 			successRate := float32(stats.success) / float32(stats.total)
+ 
+diff --git a/check/round_stats.go b/check/round_stats.go
+new file mode 100644
+index 0000000..a538994
+--- /dev/null
++++ b/check/round_stats.go
+@@ -0,0 +1,49 @@
++package check
++
++import "sync"
++
++type SourceCounts struct {
++	Unique int `json:"unique"`
++	Usable int `json:"usable"`
++}
++
++type ProtocolCounts struct {
++	Checked int `json:"checked"`
++	Alive   int `json:"alive"`
++}
++
++type RoundStats struct {
++	Parsed    int                       `json:"parsed"`
++	Unique    int                       `json:"unique"`
++	Sources   map[string]SourceCounts   `json:"sources,omitempty"`
++	Protocols map[string]ProtocolCounts `json:"protocols,omitempty"`
++	Failures  map[string]int            `json:"failures,omitempty"`
++	mu        sync.Mutex
++}
++
++func (s *RoundStats) recordProbe(proxy map[string]any, failure string) {
++	if s == nil {
++		return
++	}
++	protocol, _ := proxy["type"].(string)
++	switch protocol {
++	case "ss", "ssr", "vmess", "vless", "trojan", "http", "socks5", "snell",
++		"hysteria", "hysteria2", "hy2", "tuic", "wireguard", "ssh", "mieru", "anytls", "masque", "trusttunnel":
++	default:
++		protocol = "other"
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.Protocols == nil {
++		s.Protocols = make(map[string]ProtocolCounts)
++		s.Failures = make(map[string]int)
++	}
++	counts := s.Protocols[protocol]
++	counts.Checked++
++	if failure == "" {
++		counts.Alive++
++	} else {
++		s.Failures[failure]++
++	}
++	s.Protocols[protocol] = counts
++}
+diff --git a/proxy/dedup.go b/proxy/dedup.go
+index 3c1ffff..590c86f 100644
+--- a/proxy/dedup.go
++++ b/proxy/dedup.go
+@@ -6,26 +6,34 @@ import (
+ 	"encoding/json"
+ )
+ 
+-// Deduplicate only identical configurations, ignoring display and source metadata.
+-// Preserve input order and retain unencodable configurations rather than drop them.
++// ConfigSet records exact connection configurations in subscription order.
++type ConfigSet map[[sha256.Size]byte]struct{}
++
++// Add returns whether a configuration should enter the check queue.
++func (seen ConfigSet) Add(proxy map[string]any) bool {
++	server, _ := proxy["server"].(string)
++	if server == "" {
++		return false
++	}
++	key, err := fingerprint(proxy)
++	if err != nil {
++		return true
++	}
++	if _, exists := seen[key]; exists {
++		return false
++	}
++	seen[key] = struct{}{}
++	return true
++}
++
++// DeduplicateProxies ignores display and source metadata and preserves input order.
+ func DeduplicateProxies(proxies []map[string]any) []map[string]any {
+-	seen := make(map[[sha256.Size]byte]struct{})
++	seen := make(ConfigSet)
+ 	result := make([]map[string]any, 0, len(proxies))
+ 	for _, proxy := range proxies {
+-		server, _ := proxy["server"].(string)
+-		if server == "" {
+-			continue
+-		}
+-		key, err := fingerprint(proxy)
+-		if err != nil {
++		if seen.Add(proxy) {
+ 			result = append(result, proxy)
+-			continue
+-		}
+-		if _, ok := seen[key]; ok {
+-			continue
+ 		}
+-		seen[key] = struct{}{}
+-		result = append(result, proxy)
+ 	}
+ 	return result
+ }
+diff --git a/proxy/get.go b/proxy/get.go
+index 3a9f1a2..37a66fb 100644
+--- a/proxy/get.go
++++ b/proxy/get.go
+@@ -47,158 +47,150 @@ type subEntry struct {
+ 	source string
+ }
+ 
+-func GetProxies() ([]map[string]any, error) {
++func GetProxies(ctx context.Context, consume func([]map[string]any) error) error {
+ 
+ 	// 解析本地与远程订阅清单
+-	subUrls, localNum, remoteNum := resolveSubUrls()
++	subUrls, localNum, remoteNum := resolveSubUrls(ctx)
+ 	slog.Info("订阅链接数量", "本地", localNum, "远程", remoteNum, "总计", len(subUrls))
+ 
+ 	if len(config.GlobalConfig.NodeType) > 0 {
+ 		slog.Info("只筛选用户设置的协议", "type", config.GlobalConfig.NodeType)
+ 	}
+ 
+-	var wg sync.WaitGroup
+ 	parsed := make([]bool, len(subUrls))
+-	// Subscription-fetch concurrency is decoupled from the alive-check
+-	// concurrency: most users want dozens of cheap HTTP fetches in parallel
+-	// even when the alive-check pool is tuned large. Falls back to 2 if
+-	// the user hasn't set it (zero value).
+-	subFetchConcurrency := config.GlobalConfig.SubUrlsConcurrent
+-	if subFetchConcurrency <= 0 {
+-		subFetchConcurrency = 2
++	// Release each window after writing its candidates. Preserve source order.
++	concurrency := config.GlobalConfig.SubUrlsConcurrent
++	if concurrency <= 0 {
++		concurrency = 2
+ 	}
+-	concurrentLimit := make(chan struct{}, subFetchConcurrency) // 限制并发数
+-
+-	// 按订阅顺序预分配槽位,每个 goroutine 只写自己的下标,无竞争
+-	// 这样即便是并发获取,最终合并时仍能保持 subUrls 的顺序(本地在前,远程在后)
+-	buckets := make([][]map[string]any, len(subUrls))
+-
+-	// 启动工作协程
+-	for idx, subUrl := range subUrls {
+-		wg.Add(1)
+-		concurrentLimit <- struct{}{} // 获取令牌
+-
+-		go func(i int, e subEntry) {
+-			defer wg.Done()
+-			defer func() { <-concurrentLimit }() // 释放令牌
+-
+-			url := e.url
+-			data, err := GetDateFromSubs(url)
+-			if err != nil {
+-				reason := "download_failed"
+-				if errors.Is(err, errSubscriptionTooLarge) {
+-					reason = "size_limit"
++	for first := 0; first < len(subUrls); first += concurrency {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		batch := subUrls[first:min(first+concurrency, len(subUrls))]
++		buckets := make([][]map[string]any, len(batch))
++		var wg sync.WaitGroup
++		for slot, subUrl := range batch {
++			i := first + slot
++			wg.Add(1)
++
++			go func(e subEntry) {
++				defer wg.Done()
++
++				url := e.url
++				data, err := getSubscription(ctx, url)
++				if err != nil {
++					reason := "download_failed"
++					if errors.Is(err, errSubscriptionTooLarge) {
++						reason = "size_limit"
++					}
++					slog.Warn("Не удалось загрузить подписку", "source_index", i+1, "reason", reason)
++					return
+ 				}
+-				slog.Warn("Не удалось загрузить подписку", "source_index", i+1, "reason", reason)
+-				return
+-			}
+ 
+-			var tag string
+-			if d, err := u.Parse(url); err == nil {
+-				tag = d.Fragment
+-			}
++				var tag string
++				if d, err := u.Parse(url); err == nil {
++					tag = d.Fragment
++				}
+ 
+-			var local []map[string]any
++				var local []map[string]any
+ 
+-			var con map[string]any
+-			err = yaml.Unmarshal(data, &con)
+-			if err != nil {
+-				proxyList, err := convert.ConvertsV2Ray(data)
++				var con map[string]any
++				err = yaml.Unmarshal(data, &con)
+ 				if err != nil {
+-					slog.Warn("Не удалось разобрать подписку", "source_index", i+1, "reason", "invalid_format")
+-					return
+-				}
+-				parsed[i] = true
+-				slog.Debug("Подписка разобрана", "source_index", i+1, "count", len(proxyList))
+-				local = make([]map[string]any, 0, len(proxyList))
+-				for _, proxy := range proxyList {
+-					normalizeConvertedURI(proxy)
+-					// 只测试指定协议
+-					if t, ok := proxy["type"].(string); ok {
+-						if len(config.GlobalConfig.NodeType) > 0 && !lo.Contains(config.GlobalConfig.NodeType, t) {
+-							continue
+-						}
++					proxyList, err := convert.ConvertsV2Ray(data)
++					if err != nil {
++						slog.Warn("Не удалось разобрать подписку", "source_index", i+1, "reason", "invalid_format")
++						return
+ 					}
++					parsed[i] = true
++					slog.Debug("Подписка разобрана", "source_index", i+1, "count", len(proxyList))
++					local = make([]map[string]any, 0, len(proxyList))
++					for _, proxy := range proxyList {
++						normalizeConvertedURI(proxy)
++						// 只测试指定协议
++						if t, ok := proxy["type"].(string); ok {
++							if len(config.GlobalConfig.NodeType) > 0 && !lo.Contains(config.GlobalConfig.NodeType, t) {
++								continue
++							}
++						}
+ 
+-					// 为每个节点添加订阅链接来源信息和备注
+-					proxy["sub_url"] = url
+-					if tag != "" {
+-						proxy["sub_tag"] = tag
++						// 为每个节点添加订阅链接来源信息和备注
++						proxy["sub_url"] = url
++						if tag != "" {
++							proxy["sub_tag"] = tag
++						}
++						local = append(local, proxy)
+ 					}
+-					local = append(local, proxy)
++					buckets[slot] = local
++					return
+ 				}
+-				buckets[i] = local
+-				return
+-			}
+ 
+-			proxyInterface, ok := con["proxies"]
+-			if !ok || proxyInterface == nil {
+-				slog.Warn("В подписке отсутствует список прокси", "source_index", i+1)
+-				return
+-			}
++				proxyInterface, ok := con["proxies"]
++				if !ok || proxyInterface == nil {
++					slog.Warn("В подписке отсутствует список прокси", "source_index", i+1)
++					return
++				}
+ 
+-			proxyList, ok := proxyInterface.([]any)
+-			if !ok {
+-				return
+-			}
+-			parsed[i] = true
+-			slog.Debug("Подписка разобрана", "source_index", i+1, "count", len(proxyList))
+-			local = make([]map[string]any, 0, len(proxyList))
+-			for _, proxy := range proxyList {
+-				if proxyMap, ok := proxy.(map[string]any); ok {
+-					if t, ok := proxyMap["type"].(string); ok {
+-						// 只测试指定协议
+-						if len(config.GlobalConfig.NodeType) > 0 && !lo.Contains(config.GlobalConfig.NodeType, t) {
+-							continue
+-						}
+-						// 虽然支持mihomo支持下划线，但是这里为了规范，还是改成横杠
+-						// todo: 不知道后边还有没有这类问题
+-						switch t {
+-						case "hysteria2", "hy2":
+-							if _, ok := proxyMap["obfs_password"]; ok {
+-								proxyMap["obfs-password"] = proxyMap["obfs_password"]
+-								delete(proxyMap, "obfs_password")
++				proxyList, ok := proxyInterface.([]any)
++				if !ok {
++					return
++				}
++				parsed[i] = true
++				slog.Debug("Подписка разобрана", "source_index", i+1, "count", len(proxyList))
++				local = make([]map[string]any, 0, len(proxyList))
++				for _, proxy := range proxyList {
++					if proxyMap, ok := proxy.(map[string]any); ok {
++						if t, ok := proxyMap["type"].(string); ok {
++							// 只测试指定协议
++							if len(config.GlobalConfig.NodeType) > 0 && !lo.Contains(config.GlobalConfig.NodeType, t) {
++								continue
++							}
++							// 虽然支持mihomo支持下划线，但是这里为了规范，还是改成横杠
++							// todo: 不知道后边还有没有这类问题
++							switch t {
++							case "hysteria2", "hy2":
++								if _, ok := proxyMap["obfs_password"]; ok {
++									proxyMap["obfs-password"] = proxyMap["obfs_password"]
++									delete(proxyMap, "obfs_password")
++								}
+ 							}
+ 						}
++						// 为每个节点添加订阅链接来源信息和备注
++						proxyMap["sub_url"] = url
++						if tag != "" {
++							proxyMap["sub_tag"] = tag
++						}
++						local = append(local, proxyMap)
+ 					}
+-					// 为每个节点添加订阅链接来源信息和备注
+-					proxyMap["sub_url"] = url
+-					if tag != "" {
+-						proxyMap["sub_tag"] = tag
+-					}
+-					local = append(local, proxyMap)
++				}
++				buckets[slot] = local
++			}(subEntry{url: utils.WarpUrl(subUrl.url), source: subUrl.source})
++		}
++		wg.Wait()
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		for _, nodes := range buckets {
++			if len(nodes) > 0 {
++				if err := consume(nodes); err != nil {
++					return err
+ 				}
+ 			}
+-			buckets[i] = local
+-		}(idx, subEntry{url: utils.WarpUrl(subUrl.url), source: subUrl.source})
++		}
+ 	}
+-
+-	// 等待所有工作协程完成
+-	wg.Wait()
+-
+ 	if len(subUrls) == 0 && len(config.GlobalConfig.SubUrlsRemote) > 0 {
+-		return nil, errors.New("удалённые списки не дали ни одного источника")
++		return errors.New("удалённые списки не дали ни одного источника")
+ 	}
+ 	if len(subUrls) > 0 && !slices.Contains(parsed, true) {
+-		return nil, errors.New("ни одна подписка не разобрана")
+-	}
+-
+-	// 按订阅顺序合并,保证本地订阅在前、远程订阅在后,订阅内节点顺序也保留
+-	total := 0
+-	for _, b := range buckets {
+-		total += len(b)
+-	}
+-	mihomoProxies := make([]map[string]any, 0, total)
+-	for _, b := range buckets {
+-		mihomoProxies = append(mihomoProxies, b...)
++		return errors.New("ни одна подписка не разобрана")
+ 	}
+-
+-	return mihomoProxies, nil
++	return ctx.Err()
+ }
+ 
+ // from 3k
+ // resolveSubUrls 合并本地与远程订阅清单并去重
+-func resolveSubUrls() ([]subEntry, int, int) {
++func resolveSubUrls(ctx context.Context) ([]subEntry, int, int) {
+ 	// 计数
+ 	var localNum, remoteNum int
+ 	localNum = len(config.GlobalConfig.SubUrls)
+@@ -212,7 +204,7 @@ func resolveSubUrls() ([]subEntry, int, int) {
+ 	// 远程清单
+ 	if len(config.GlobalConfig.SubUrlsRemote) != 0 {
+ 		for _, d := range config.GlobalConfig.SubUrlsRemote {
+-			if remote, err := fetchRemoteSubUrls(utils.WarpUrl(d)); err != nil {
++			if remote, err := fetchRemoteSubUrls(ctx, utils.WarpUrl(d)); err != nil {
+ 				slog.Warn("Не удалось загрузить удалённый список источников")
+ 			} else {
+ 				remoteNum += len(remote)
+@@ -244,11 +236,11 @@ func resolveSubUrls() ([]subEntry, int, int) {
+ // 支持两种格式：
+ // 1) 纯文本，按换行分隔，支持以 # 开头的注释与空行
+ // 2) YAML/JSON 的字符串数组
+-func fetchRemoteSubUrls(listURL string) ([]string, error) {
++func fetchRemoteSubUrls(ctx context.Context, listURL string) ([]string, error) {
+ 	if listURL == "" {
+ 		return nil, errors.New("empty list url")
+ 	}
+-	data, err := GetDateFromSubs(listURL)
++	data, err := getSubscription(ctx, listURL)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -277,6 +269,10 @@ func fetchRemoteSubUrls(listURL string) ([]string, error) {
+ 
+ // 订阅链接中获取数据
+ func GetDateFromSubs(subUrl string) ([]byte, error) {
++	return getSubscription(context.Background(), subUrl)
++}
++
++func getSubscription(ctx context.Context, subUrl string) ([]byte, error) {
+ 	maxRetries := config.GlobalConfig.SubUrlsReTry
+ 	// 重试间隔
+ 	retryInterval := config.GlobalConfig.SubUrlsRetryInterval
+@@ -311,10 +307,16 @@ func GetDateFromSubs(subUrl string) ([]byte, error) {
+ 
+ 	for i := range maxRetries {
+ 		if i > 0 {
+-			time.Sleep(time.Duration(retryInterval) * time.Second)
++			timer := time.NewTimer(time.Duration(retryInterval) * time.Second)
++			select {
++			case <-ctx.Done():
++				timer.Stop()
++				return nil, ctx.Err()
++			case <-timer.C:
++			}
+ 		}
+ 
+-		req, err := http.NewRequest("GET", subUrl, nil)
++		req, err := http.NewRequestWithContext(ctx, http.MethodGet, subUrl, nil)
+ 		if err != nil {
+ 			lastErr = err
+ 			continue
+diff --git a/save/run.go b/save/run.go
+index 8012af7..56f50a4 100644
+--- a/save/run.go
++++ b/save/run.go
+@@ -8,16 +8,18 @@ import (
+ 	"path/filepath"
+ 	"time"
+ 
++	"github.com/beck-8/subs-check/check"
+ 	"github.com/beck-8/subs-check/utils"
+ )
+ 
+ type RunStatus struct {
+-	State           string     `json:"state"`
+-	StartedAt       time.Time  `json:"startedAt"`
+-	FinishedAt      *time.Time `json:"finishedAt,omitempty"`
+-	LastCompletedAt *time.Time `json:"lastCompletedAt,omitempty"`
+-	LastNonemptyAt  *time.Time `json:"lastNonemptyAt,omitempty"`
+-	NodeCount       int        `json:"nodeCount"`
++	State           string            `json:"state"`
++	StartedAt       time.Time         `json:"startedAt"`
++	FinishedAt      *time.Time        `json:"finishedAt,omitempty"`
++	LastCompletedAt *time.Time        `json:"lastCompletedAt,omitempty"`
++	LastNonemptyAt  *time.Time        `json:"lastNonemptyAt,omitempty"`
++	Stats           *check.RoundStats `json:"stats,omitempty"`
++	NodeCount       int               `json:"nodeCount"`
+ }
+ 
+ func runStatusPath() string {
