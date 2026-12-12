@@ -15,14 +15,7 @@ for credential in read upload; do
 		openssl rand -hex 32 > "$file"
 	fi
 done
-image=xream/sub-store@sha256:324d9ad0922ec7255de504bac33dc5ba857a7c8644fa12c8d18ea527c6010114
-if ! docker container inspect subs-check-sub-store >/dev/null 2>&1; then
-	docker run -d --name subs-check-sub-store --restart unless-stopped \
-		--memory 256m --pids-limit 128 --log-driver local \
-		-p 127.0.0.1:18343:3000 \
-		-e SUB_STORE_BACKEND_API_HOST=0.0.0.0 -e SUB_STORE_BACKEND_API_PORT=3000 \
-		-v /var/lib/subs-check-sub-store:/opt/app/data "$image" >/dev/null
-fi
+sh ./sub-store.sh
 install -D -m 0755 publisher.py /usr/local/libexec/subs-check-publisher.py
 install -m 0644 subs-check-publisher.service /etc/systemd/system/
 systemctl daemon-reload
