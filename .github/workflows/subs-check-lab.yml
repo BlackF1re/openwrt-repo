@@ -1,0 +1,58 @@
+name: Windows source audit lab
+on:
+  push:
+    branches: [lab/source-audit]
+    paths:
+      - 'packages/subs-check/**'
+      - '.github/workflows/subs-check-lab.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Build lab checker
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          work="$RUNNER_TEMP/src"
+          git init -q "$work"
+          git -C "$work" remote add origin https://github.com/beck-8/subs-check.git
+          git -C "$work" fetch --depth=1 origin 910c90d29a1fa7b4e82eb4c23934f5a12548798f
+          git -C "$work" checkout --detach FETCH_HEAD
+          for p in "$root"/packages/subs-check/patches/*.patch; do
+            git -C "$work" apply --check "$p"
+            git -C "$work" apply "$p"
+          done
+          cd "$work"
+          go mod download
+          go mod verify
+          CGO_ENABLED=0 go test -tags=headless -mod=readonly ./app ./proxy ./check ./save/...
+          mkdir "$RUNNER_TEMP/lab"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags=headless -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w -X main.Version=1.6.6-r8-lab -X main.CurrentCommit=910c90d" -o "$RUNNER_TEMP/lab/subs-check.exe" .
+          cp LICENSE "$RUNNER_TEMP/lab/LICENSE"
+          cd "$RUNNER_TEMP/lab"
+          sha256sum subs-check.exe > SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: subs-check-windows-lab
+          path: ${{ runner.temp }}/lab/
+          if-no-files-found: error
+          retention-days: 7
+  smoke:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: subs-check-windows-lab
+      - name: Smoke test
+        shell: pwsh
+        run: .\subs-check.exe -h

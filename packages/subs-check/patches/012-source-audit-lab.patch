@@ -1,0 +1,466 @@
+diff --git a/proxy/get.go b/proxy/get.go
+--- a/proxy/get.go
++++ b/proxy/get.go
+@@ -10,6 +10,7 @@
+ 	"log/slog"
+ 	"net"
+ 	"net/http"
++	"os"
+ 	u "net/url"
+ 	"slices"
+ 	"strings"
+@@ -47,7 +48,7 @@
+ 	source string
+ }
+ 
+-func GetProxies(ctx context.Context, consume func([]map[string]any) error) error {
++func GetProxies(ctx context.Context, consume func([]map[string]any) error, audits ...func(string, string, int)) error {
+ 
+ 	// 解析本地与远程订阅清单
+ 	subUrls, localNum, remoteNum := resolveSubUrls(ctx)
+@@ -78,12 +79,23 @@
+ 				defer wg.Done()
+ 
+ 				url := e.url
++				status := "invalid_format"
++				rawCount := 0
++				defer func() {
++					if parsed[i] {
++						status = "ok"
++						if len(buckets[slot]) == 0 { status = "empty" }
++					}
++					for _, audit := range audits { audit(url, status, rawCount) }
++				}()
+ 				data, err := getSubscription(ctx, url)
+ 				if err != nil {
+ 					reason := "download_failed"
++					if strings.Contains(err.Error(), "HTTP status: 404") { reason = "http_404" }
+ 					if errors.Is(err, errSubscriptionTooLarge) {
+ 						reason = "size_limit"
+ 					}
++					status = reason
+ 					slog.Warn("Не удалось загрузить подписку", "source_index", i+1, "reason", reason)
+ 					return
+ 				}
+@@ -104,6 +116,7 @@
+ 						return
+ 					}
+ 					parsed[i] = true
++					rawCount = len(proxyList)
+ 					slog.Debug("Подписка разобрана", "source_index", i+1, "count", len(proxyList))
+ 					local = make([]map[string]any, 0, len(proxyList))
+ 					for _, proxy := range proxyList {
+@@ -137,6 +150,7 @@
+ 					return
+ 				}
+ 				parsed[i] = true
++				rawCount = len(proxyList)
+ 				slog.Debug("Подписка разобрана", "source_index", i+1, "count", len(proxyList))
+ 				local = make([]map[string]any, 0, len(proxyList))
+ 				for _, proxy := range proxyList {
+@@ -285,6 +299,8 @@
+ 		timeout = 10
+ 	}
+ 	var lastErr error
++	limit := maxSubscriptionBytes
++	if os.Getenv("SUB_CHECK_AUDIT_DIR") != "" { limit = 32 * 1024 * 1024 }
+ 
+ 	transport := &http.Transport{
+ 		Proxy:                 http.ProxyFromEnvironment,
+@@ -335,21 +351,21 @@
+ 		}
+ 		if resp.StatusCode != 200 {
+ 			resp.Body.Close()
+-			lastErr = fmt.Errorf("返回状态码: %d", resp.StatusCode)
++			lastErr = fmt.Errorf("HTTP status: %d", resp.StatusCode)
+ 			continue
+ 		}
+ 
+-		if resp.ContentLength > maxSubscriptionBytes {
++		if resp.ContentLength > int64(limit) {
+ 			resp.Body.Close()
+ 			return nil, errSubscriptionTooLarge
+ 		}
+-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
++		body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
+ 		resp.Body.Close()
+ 		if err != nil {
+ 			lastErr = fmt.Errorf("读取响应数据错误: %w", err)
+ 			continue
+ 		}
+-		if len(body) > maxSubscriptionBytes {
++		if len(body) > limit {
+ 			return nil, errSubscriptionTooLarge
+ 		}
+ 		return body, nil
+diff --git a/check/check.go b/check/check.go
+--- a/check/check.go
++++ b/check/check.go
+@@ -175,7 +175,17 @@
+ }
+ 
+ // Check 执行代理检测的主函数
+-func Check(stats *RoundStats) ([]Result, error) {
++func Check(stats *RoundStats) (results []Result, retErr error) {
++	if stats == nil { stats = &RoundStats{} }
++	audit, err := newSourceAudit(os.Getenv("SUB_CHECK_AUDIT_DIR"))
++	if err != nil { return nil, err }
++	if audit != nil {
++		stats.audit = audit
++		defer func() {
++			if err := audit.finish(results, retErr); err != nil && retErr == nil { retErr = err }
++			stats.audit = nil
++		}()
++	}
+ 	probe, err := url.Parse(config.GlobalConfig.AliveTestUrl)
+ 	if err != nil || probe.Scheme != "https" || probe.Hostname() == "" || probe.User != nil {
+ 		return nil, fmt.Errorf("alive-test-url должен быть HTTPS-адресом без учётных данных")
+@@ -196,13 +206,14 @@
+ 		return nil, fmt.Errorf("не удалось создать очередь проверки: %w", err)
+ 	}
+ 	defer spool.close()
++	spool.audit = audit
+ 	if err := spool.add(ctx, config.GlobalProxies); err != nil {
+ 		return nil, err
+ 	}
+ 	config.GlobalProxies = nil
+ 	if err := proxyutils.GetProxies(ctx, func(nodes []map[string]any) error {
+ 		return spool.add(ctx, nodes)
+-	}); err != nil {
++	}, audit.source); err != nil {
+ 		return nil, fmt.Errorf("не удалось загрузить узлы: %w", err)
+ 	}
+ 	spool.seen = nil
+@@ -593,7 +604,9 @@
+ 	}
+ 
+ 	pc.stats.recordProbe(proxy, "")
+-	return &aliveResult{Proxy: proxy, Latency: time.Since(started)}
++	latency := time.Since(started)
++	if pc.stats != nil && pc.stats.audit != nil { pc.stats.audit.latency(proxy, latency) }
++	return &aliveResult{Proxy: proxy, Latency: latency}
+ }
+ 
+ // checkSpeed attaches a measurement when the speed test succeeds.
+@@ -608,6 +621,11 @@
+ 	}
+ 	defer httpClient.Close()
+ 
++	if pc.stats != nil && pc.stats.audit != nil {
++		speed, err := auditSpeed(httpClient.Client, speedTestURL)
++		if err == nil { r.Speed = speed; r.SpeedMeasured = true }
++		return
++	}
+ 	speed, _, err := platform.CheckSpeed(httpClient.Client, Bucket, httpClient.BytesRead, speedTestURL)
+ 	if err != nil {
+ 		return
+diff --git a/check/candidates.go b/check/candidates.go
+--- a/check/candidates.go
++++ b/check/candidates.go
+@@ -18,6 +18,7 @@
+ }
+ 
+ type candidateSpool struct {
++	audit   *sourceAudit
+ 	file    *os.File
+ 	records []candidateRecord
+ 	totals  map[string]int
+@@ -50,6 +51,7 @@
+ 		if err := ctx.Err(); err != nil {
+ 			return err
+ 		}
++		if s.audit != nil { s.audit.add(node) }
+ 		if !s.seen.Add(node) {
+ 			continue
+ 		}
+@@ -57,8 +59,10 @@
+ 		if err != nil {
+ 			return errors.New("не удалось подготовить конфигурацию к проверке")
+ 		}
+-		if s.size+int64(len(data)) > maxCandidateSpoolBytes {
+-			return errors.New("очередь проверки превышает 128 МиБ")
++		limit := int64(maxCandidateSpoolBytes)
++		if s.audit != nil { limit = 2 << 30 }
++		if s.size+int64(len(data)) > limit {
++			return fmt.Errorf("очередь проверки превышает %d МиБ", limit >> 20)
+ 		}
+ 		if _, err := s.file.Write(data); err != nil {
+ 			return fmt.Errorf("не удалось записать очередь проверки: %w", err)
+diff --git a/check/round_stats.go b/check/round_stats.go
+--- a/check/round_stats.go
++++ b/check/round_stats.go
+@@ -18,6 +18,7 @@
+ 	Sources   map[string]SourceCounts   `json:"sources,omitempty"`
+ 	Protocols map[string]ProtocolCounts `json:"protocols,omitempty"`
+ 	Failures  map[string]int            `json:"failures,omitempty"`
++	audit     *sourceAudit
+ 	mu        sync.Mutex
+ }
+ 
+@@ -25,6 +26,7 @@
+ 	if s == nil {
+ 		return
+ 	}
++	if s.audit != nil { s.audit.probe(proxy, failure) }
+ 	protocol, _ := proxy["type"].(string)
+ 	switch protocol {
+ 	case "ss", "ssr", "vmess", "vless", "trojan", "http", "socks5", "snell",
+diff --git a/check/source_audit.go b/check/source_audit.go
+new file mode 100644
+--- /dev/null
++++ b/check/source_audit.go
+@@ -0,0 +1,216 @@
++package check
++
++import (
++	"encoding/csv"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++	proxyutils "github.com/beck-8/subs-check/proxy"
++)
++
++type auditSource struct {
++	url, status string
++	parsed int
++}
++type auditNode struct {
++	protocol, network, server, port string
++	sources map[string]struct{}
++	checked, alive, measured bool
++	reason string
++	latency int64
++	speed int
++}
++type sourceAudit struct {
++	dir string
++	start time.Time
++	mu sync.Mutex
++	sources map[string]*auditSource
++	nodes map[string]*auditNode
++	unidentified int
++}
++
++func newSourceAudit(base string) (*sourceAudit, error) {
++	if base == "" { return nil, nil }
++	if err := os.MkdirAll(base, 0700); err != nil { return nil, err }
++	dir, err := os.MkdirTemp(base, "run-"+time.Now().UTC().Format("20060102-150405")+"-")
++	if err != nil { return nil, err }
++	return &sourceAudit{dir:dir, start:time.Now(), sources:map[string]*auditSource{}, nodes:map[string]*auditNode{}}, nil
++}
++
++func (a *sourceAudit) source(raw, status string, count int) {
++	if a == nil { return }
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	id := sourceID(raw)
++	display := raw
++	if u, err := url.Parse(raw); err == nil {
++		u.User = nil
++		u.Fragment = ""
++		if u.RawQuery != "" { u.RawQuery = ""; u.ForceQuery = false; display = u.String()+" [query omitted]" } else { display = u.String() }
++	}
++	a.sources[id] = &auditSource{url:display, status:status, parsed:count}
++}
++
++func auditField(v any) string {
++	if v == nil { return "" }
++	return fmt.Sprint(v)
++}
++
++func (a *sourceAudit) add(p map[string]any) {
++	server, _ := p["server"].(string)
++	id := proxyutils.ConfigID(p)
++	if server == "" || id == "" { a.unidentified++; return }
++	raw, _ := p["sub_url"].(string)
++	sid := sourceID(raw)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if a.sources[sid] == nil { a.sources[sid] = &auditSource{status:"history_or_unknown"} }
++	n := a.nodes[id]
++	if n == nil {
++		n = &auditNode{protocol:auditField(p["type"]), network:auditField(p["network"]), server:server, port:auditField(p["port"]), sources:map[string]struct{}{}}
++		a.nodes[id] = n
++	}
++	n.sources[sid] = struct{}{}
++}
++
++func (a *sourceAudit) probe(p map[string]any, failure string) {
++	id := proxyutils.ConfigID(p)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if n := a.nodes[id]; n != nil { n.checked = true; n.alive = failure == ""; n.reason = failure }
++}
++
++func (a *sourceAudit) latency(p map[string]any, d time.Duration) {
++	id := proxyutils.ConfigID(p)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if n := a.nodes[id]; n != nil { n.latency = d.Milliseconds() }
++}
++
++func (n *auditNode) fast() bool { return n.alive && n.measured && n.speed >= 250 && n.latency <= 1500 }
++
++func auditSpeed(client *http.Client, target string) (int, error) {
++	u, err := url.Parse(target)
++	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil { return 0, fmt.Errorf("invalid HTTPS speed URL") }
++	expected := int64(config.GlobalConfig.DownloadMB) << 20
++	if expected <= 0 || expected > 32<<20 { return 0, fmt.Errorf("invalid speed payload size") }
++	timeout := time.Duration(config.GlobalConfig.DownloadTimeout)*time.Second
++	if timeout <= 0 { timeout = 15*time.Second }
++	c := *client
++	c.Timeout = timeout
++	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	req, err := http.NewRequest(http.MethodGet, target, nil)
++	if err != nil { return 0, err }
++	req.Header.Set("Accept-Encoding", "identity")
++	start := time.Now()
++	resp, err := c.Do(req)
++	if err != nil { return 0, err }
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK { return 0, fmt.Errorf("unexpected speed HTTP status: %d", resp.StatusCode) }
++	if resp.ContentLength >= 0 && resp.ContentLength != expected { return 0, fmt.Errorf("unexpected content length") }
++	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, expected+1))
++	if err != nil || n != expected { return 0, fmt.Errorf("incomplete or unexpected speed payload") }
++	return int(float64(n)/1024/time.Since(start).Seconds()), nil
++}
++
++type auditCounts struct { unique, checked, alive, measured, fast, exclusiveAlive, exclusiveFast int }
++
++func auditSafe(s string) string {
++	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
++	t := strings.TrimSpace(s)
++	if t != "" && strings.ContainsRune("=+-@", rune(t[0])) { return "'"+s }
++	return s
++}
++
++func writeAuditCSV(path string, header []string, emit func(func([]string) error) error) error {
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++	if err != nil { return err }
++	defer f.Close()
++	if _, err := f.WriteString("\ufeff"); err != nil { return err }
++	w := csv.NewWriter(f)
++	if err := w.Write(header); err != nil { return err }
++	err = emit(func(row []string) error {
++		for i := range row { row[i] = auditSafe(row[i]) }
++		return w.Write(row)
++	})
++	w.Flush()
++	if err != nil { return err }
++	if err := w.Error(); err != nil { return err }
++	return f.Close()
++}
++
++func (a *sourceAudit) finish(results []Result, roundErr error) error {
++	for _, r := range results {
++		if n := a.nodes[proxyutils.ConfigID(r.Proxy)]; n != nil {
++			n.latency = r.Latency.Milliseconds()
++			n.measured, n.speed = r.SpeedMeasured, r.Speed
++		}
++	}
++	counts := map[string]*auditCounts{}
++	for sid := range a.sources { counts[sid] = &auditCounts{} }
++	ids := make([]string,0,len(a.nodes))
++	checked, alive, measured, fast := 0,0,0,0
++	for id,n := range a.nodes {
++		ids = append(ids,id)
++		if n.checked { checked++ }
++		if n.alive { alive++ }
++		if n.measured { measured++ }
++		if n.fast() { fast++ }
++		for sid := range n.sources {
++			c := counts[sid]; c.unique++
++			if n.checked { c.checked++ }
++			if n.alive { c.alive++; if len(n.sources)==1 { c.exclusiveAlive++ } }
++			if n.measured { c.measured++ }
++			if n.fast() { c.fast++; if len(n.sources)==1 { c.exclusiveFast++ } }
++		}
++	}
++	sort.Strings(ids)
++	sids := make([]string,0,len(counts))
++	for sid := range counts { sids=append(sids,sid) }
++	sort.Slice(sids,func(i,j int)bool{
++		x,y:=counts[sids[i]],counts[sids[j]]
++		if x.exclusiveFast!=y.exclusiveFast { return x.exclusiveFast>y.exclusiveFast }
++		if x.exclusiveAlive!=y.exclusiveAlive { return x.exclusiveAlive>y.exclusiveAlive }
++		if x.alive!=y.alive { return x.alive>y.alive }
++		return sids[i]<sids[j]
++	})
++	atoi:=strconv.Itoa
++	if err:=writeAuditCSV(filepath.Join(a.dir,"sources.csv"),[]string{"source_id","url","status","parsed","unique","checked","alive","alive_percent","speed_measured","fast","exclusive_alive","exclusive_fast"},func(write func([]string)error)error{
++		for _,sid:=range sids{
++			s,c:=a.sources[sid],counts[sid]
++			pct:=""
++			if c.checked>0 { pct=fmt.Sprintf("%.2f",100*float64(c.alive)/float64(c.checked)) }
++			if err:=write([]string{sid,s.url,s.status,atoi(s.parsed),atoi(c.unique),atoi(c.checked),atoi(c.alive),pct,atoi(c.measured),atoi(c.fast),atoi(c.exclusiveAlive),atoi(c.exclusiveFast)});err!=nil{return err}
++		}
++		return nil
++	});err!=nil{return err}
++	if err:=writeAuditCSV(filepath.Join(a.dir,"nodes.csv"),[]string{"config_id","protocol","transport","server","port","checked","alive","reason","latency_ms","speed_KiB_s","speed_measured","fast","source_count"},func(write func([]string)error)error{
++		for _,id:=range ids{
++			n:=a.nodes[id];lat,speed:="",""
++			if n.alive{lat=strconv.FormatInt(n.latency,10)}
++			if n.measured{speed=atoi(n.speed)}
++			if err:=write([]string{id,n.protocol,n.network,n.server,n.port,strconv.FormatBool(n.checked),strconv.FormatBool(n.alive),n.reason,lat,speed,strconv.FormatBool(n.measured),strconv.FormatBool(n.fast()),atoi(len(n.sources))});err!=nil{return err}
++		}
++		return nil
++	});err!=nil{return err}
++	if err:=writeAuditCSV(filepath.Join(a.dir,"memberships.csv"),[]string{"config_id","source_id"},func(write func([]string)error)error{
++		for _,id:=range ids{for sid:=range a.nodes[id].sources{if err:=write([]string{id,sid});err!=nil{return err}}}
++		return nil
++	});err!=nil{return err}
++	state:="complete"
++	if roundErr!=nil || checked!=len(ids) || a.unidentified!=0 { state="incomplete" }
++	data,err:=json.MarshalIndent(map[string]any{"state":state,"started":a.start,"finished":time.Now(),"sources":len(sids),"unique":len(ids),"checked":checked,"alive":alive,"speed_measured":measured,"fast":fast,"unidentified":a.unidentified,"fast_min_KiB_s":250,"fast_max_latency_ms":1500},"","  ")
++	if err!=nil{return err}
++	return os.WriteFile(filepath.Join(a.dir,"status.json"),data,0600)
++}
+diff --git a/check/source_audit_test.go b/check/source_audit_test.go
+new file mode 100644
+--- /dev/null
++++ b/check/source_audit_test.go
+@@ -0,0 +1,33 @@
++package check
++
++import (
++	"encoding/csv"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestSourceAuditSharedAndExclusive(t *testing.T) {
++	a,err:=newSourceAudit(t.TempDir())
++	if err!=nil { t.Fatal(err) }
++	s1,s2:="https://example.org/a","https://example.org/b"
++	a.source(s1,"ok",2)
++	a.source(s2,"ok",1)
++	node:=func(server,source string)map[string]any{return map[string]any{"server":server,"port":443,"type":"vless","sub_url":source}}
++	shared:=node("shared.example",s1)
++	other:=node("shared.example",s2)
++	exclusive:=node("exclusive.example",s1)
++	a.add(shared);a.add(other);a.add(exclusive)
++	a.probe(shared,"");a.latency(shared,time.Millisecond*200)
++	a.probe(exclusive,"")
++	if err:=a.finish([]Result{{Proxy:shared,Latency:200*time.Millisecond,Speed:1000,SpeedMeasured:true},{Proxy:exclusive,Latency:300*time.Millisecond,Speed:500,SpeedMeasured:true}},nil);err!=nil { t.Fatal(err) }
++	f,err:=os.Open(filepath.Join(a.dir,"sources.csv"));if err!=nil{t.Fatal(err)};defer f.Close()
++	rows,err:=csv.NewReader(f).ReadAll();if err!=nil{t.Fatal(err)}
++	if len(rows)!=3 {t.Fatalf("rows=%v",rows)}
++	for _,r:=range rows[1:]{
++		if strings.HasSuffix(r[1],"/a") && (r[4]!="2"||r[6]!="2"||r[9]!="2"||r[10]!="1"||r[11]!="1"){t.Fatalf("source A: %v",r)}
++		if strings.HasSuffix(r[1],"/b") && (r[4]!="1"||r[6]!="1"||r[9]!="1"||r[10]!="0"||r[11]!="0"){t.Fatalf("source B: %v",r)}
++	}
++}
