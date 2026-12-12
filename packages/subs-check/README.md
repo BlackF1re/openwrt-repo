@@ -1,19 +1,25 @@
-# Experimental subs-check on OpenWrt
+# subs-check для OpenWrt
 
-This branch is a compile-only prototype for MikroTik RB750Gr3 (MT7621, MIPS little endian).
-Upstream: https://github.com/beck-8/subs-check, v1.6.6 (910c90d29a1fa7b4e82eb4c23934f5a12548798f), GPL-3.0.
-The corresponding source is the pinned upstream tree plus the patches in this directory.
-Do not deploy to the production feed until compile, QEMU, resource and network-isolation tests pass.
+Экспериментальная сборка для MikroTik hEX RB750Gr3 (MT7621, MIPS little-endian). Исходный код состоит из [subs-check v1.6.6](https://github.com/beck-8/subs-check/tree/910c90d29a1fa7b4e82eb4c23934f5a12548798f) под GPL-3.0 и патчей из `patches/`. Зависимость Mihomo зафиксирована на версии 1.19.34.
 
-## Build
-Run `bash packages/subs-check/build.sh /absolute/output` on Linux with Go, Git and file.
-No Node.js or embedded Sub-Store bundle is included. Sub-Store is disabled at config load.
-Only the upstream navigation strings have been translated so far; no full Russian translation is claimed.
+## Сборка
 
-## Limits
-The upstream exporter only generates base64.txt/mihomo.yaml using Sub-Store. With it disabled,
-all.yaml is the input for server-side conversion. The upstream binary retains its other dependencies.
-No package, service, firewall rule, automatic scanner or publication is enabled by this experiment.
-Before a real test, verify APK architecture naming, use a controlled test source, isolate local and
-special-use destination networks, enforce a memory budget and verify stable routing under load.
-The production Beszel workflow is deliberately unchanged.
+На Linux с Go 1.27.5, Git и `file` выполните `bash packages/subs-check/build.sh /absolute/output`. Скрипт применяет патчи к зафиксированному коммиту, проверяет Go-модули, запускает тесты и собирает Linux-бинарник с `GOARCH=mipsle`, `GOMIPS=softfloat` и `CGO_ENABLED=0`. Тег `headless` исключает Node.js и встроенный Sub-Store и позволяет проверять тот же код на архитектуре сборщика. Артефакт GitHub Actions содержит бинарник, `SHA256SUMS`, лицензию и патчи. Суффикс `r4` в `1.6.6-r4` обозначает ревизию экспериментальной сборки.
+
+## Проверки на MikroTik
+
+| Набор | Результат |
+| --- | --- |
+| 40 случайных VLESS, 4 рабочих потока | 0 узлов прошли HTTPS-проверку. У 39 узлов произошёл сетевой отказ или тайм-аут. Один узел отклонён при разборе с `REALITY requires TLS`. |
+| 27 VLESS из предыдущего результата Windows | 22 прошли HTTPS-проверку на ПК, 20 на MikroTik, 17 на обоих устройствах. Запуски начались с разницей в две секунды. Использовались одинаковые входные данные, Mihomo 1.19.34, четыре рабочих потока и тайм-аут 8 с. Пик памяти MikroTik около 54 МиБ. |
+| 5 публичных подписок, 69 разных конфигураций | 5 прошли HTTPS-проверку. Продолжительность 113 с, пик cgroup 57,0 МиБ, OOM отсутствовал. |
+
+На роутере проверки выполнялись от UID/GID 999 без эффективных capabilities, в cgroup с лимитом 96 МиБ и без swap. Временный локальный HTTP-сервер с тестовой подпиской остановлен, исключение nftables удалено. Экспериментальная изоляция пока требует проверки после перезапуска и перезагрузки.
+
+Базовая диагностика выполнена на [сборке `48997373913`](https://github.com/BlackF1re/openwrt-repo/actions/runs/48997373913), SHA-256 бинарника `690b390b48d716d5e3ab0679c5f7d4377619213ccc9804fcef67359343f46d41`.
+
+## Эксплуатационные ограничения
+
+Патч `006` ограничивает размер каждой загруженной подписки и списка источников четырьмя МиБ после HTTP-декомпрессии, уменьшает параллельность скачивания по умолчанию до двух, убирает API-ключ из сообщения о запуске и сохраняет локальные файлы атомарно. Для веб-интерфейса укажите `api-key` в конфигурации или `API_KEY` в окружении. Храните рабочую конфигурацию и журналы с ограниченными правами.
+
+`all.yaml` служит входом для серверного экспорта. После пустого прогона он сохраняет предыдущие данные. Временную метку последней проверки следует сверять с `results.json`. Интерфейс частично русифицирован. Установка APK, запуск через procd, фоновое расписание и публикация через VPS ещё требуют проверки. Основной фид Beszel публикуется существующим процессом.

@@ -1,0 +1,77 @@
+diff --git a/assets/assets_darwin_amd64.go b/assets/assets_darwin_amd64.go
+index fa51c2a..449f557 100644
+--- a/assets/assets_darwin_amd64.go
++++ b/assets/assets_darwin_amd64.go
+@@ -1,5 +1,4 @@
+-//go:build darwin && amd64
+-// +build darwin,amd64
++//go:build !headless && darwin && amd64
+ 
+ package assets
+ 
+diff --git a/assets/assets_darwin_arm64.go b/assets/assets_darwin_arm64.go
+index 1b99802..96d66cf 100644
+--- a/assets/assets_darwin_arm64.go
++++ b/assets/assets_darwin_arm64.go
+@@ -1,5 +1,4 @@
+-//go:build darwin && arm64
+-// +build darwin,arm64
++//go:build !headless && darwin && arm64
+ 
+ package assets
+ 
+diff --git a/assets/assets_default.go b/assets/assets_default.go
+index f2617d7..be68fc5 100644
+--- a/assets/assets_default.go
++++ b/assets/assets_default.go
+@@ -1,5 +1,4 @@
+-//go:build (!darwin && !linux && !windows) || (linux && mipsle)
+-// +build !darwin,!linux,!windows linux,mipsle
++//go:build headless || (!darwin && !linux && !windows) || (linux && mipsle)
+ 
+ package assets
+ 
+diff --git a/assets/assets_linux_amd64.go b/assets/assets_linux_amd64.go
+index aba633d..841006e 100644
+--- a/assets/assets_linux_amd64.go
++++ b/assets/assets_linux_amd64.go
+@@ -1,5 +1,4 @@
+-//go:build linux && amd64
+-// +build linux,amd64
++//go:build !headless && linux && amd64
+ 
+ package assets
+ 
+diff --git a/assets/assets_linux_arm64.go b/assets/assets_linux_arm64.go
+index a175e2d..dc48ab9 100644
+--- a/assets/assets_linux_arm64.go
++++ b/assets/assets_linux_arm64.go
+@@ -1,5 +1,4 @@
+-//go:build linux && arm64
+-// +build linux,arm64
++//go:build !headless && linux && arm64
+ 
+ package assets
+ 
+diff --git a/assets/assets_win_amd64.go b/assets/assets_win_amd64.go
+index 92187fe..53fbaa6 100644
+--- a/assets/assets_win_amd64.go
++++ b/assets/assets_win_amd64.go
+@@ -1,5 +1,4 @@
+-//go:build windows && amd64
+-// +build windows,amd64
++//go:build !headless && windows && amd64
+ 
+ package assets
+ 
+diff --git a/assets/assets_win_arm64.go b/assets/assets_win_arm64.go
+index a8017a7..ea40413 100644
+--- a/assets/assets_win_arm64.go
++++ b/assets/assets_win_arm64.go
+@@ -1,5 +1,4 @@
+-//go:build windows && arm64
+-// +build windows,arm64
++//go:build !headless && windows && arm64
+ 
+ package assets
+ 

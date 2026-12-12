@@ -19,10 +19,10 @@ cd "$work/src"
 go version
 go mod download
 go mod verify
-CGO_ENABLED=0 go test -mod=readonly ./proxy -run 'TestExactConfigDedup|TestSubscriptionRejectsUntrustedTLS' -count=1
+CGO_ENABLED=0 go test -tags=headless -mod=readonly ./app ./proxy ./check ./save/...
 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
-  go build -mod=readonly -trimpath -buildvcs=false \
-  -ldflags="-s -w -X main.Version=1.6.6 -X main.CurrentCommit=910c90d" \
+  go build -tags=headless -mod=readonly -trimpath -buildvcs=false \
+  -ldflags="-s -w -X main.Version=1.6.6-r4 -X main.CurrentCommit=910c90d" \
   -o "$output/subs-check" .
 cp LICENSE "$output/LICENSE"
 git diff --binary > "$output/applied.patch"

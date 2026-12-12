@@ -1,0 +1,259 @@
+diff --git a/app/app.go b/app/app.go
+index ff20272..87c200a 100644
+--- a/app/app.go
++++ b/app/app.go
+@@ -206,8 +206,7 @@ func (app *App) triggerCheck() {
+ 	defer app.checking.Store(false)
+ 
+ 	if err := app.checkProxies(); err != nil {
+-		slog.Error(fmt.Sprintf("检测代理失败: %v", err))
+-		os.Exit(1)
++		slog.Error("Проверка завершилась ошибкой", "error", err)
+ 	}
+ 
+ 	// 检测完成后显示下次检查时间
+diff --git a/app/server.go b/app/server.go
+index f274add..dbcd125 100644
+--- a/app/server.go
++++ b/app/server.go
+@@ -88,11 +88,10 @@ func (app *App) newRouter() (*gin.Engine, error) {
+ 			if apiKey := os.Getenv("API_KEY"); apiKey != "" {
+ 				config.GlobalConfig.APIKey = apiKey
+ 			} else {
+-				config.GlobalConfig.APIKey = GenerateSimpleKey()
+-				slog.Warn("未设置api-key，已生成一个随机api-key", "api-key", config.GlobalConfig.APIKey)
++				return nil, fmt.Errorf("для веб-интерфейса задайте api-key или API_KEY")
+ 			}
+ 		}
+-		slog.Info("启用Web控制面板", "path", "http://ip:port/admin", "api-key", config.GlobalConfig.APIKey)
++		slog.Info("启用Web控制面板", "path", "/admin")
+ 
+ 		// 设置模板加载 - 只有在启用Web控制面板时才加载
+ 		router.SetHTMLTemplate(template.Must(template.New("").ParseFS(configFS, "templates/*.html")))
+diff --git a/config/config.go b/config/config.go
+index 65536b5..985ca8b 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -93,7 +93,7 @@ var GlobalConfig = &Config{
+ 	AliveTestUrl:       "http://gstatic.com/generate_204",
+ 	SubUrlsGetUA:       "clash.meta (https://github.com/beck-8/subs-check)",
+ 	SubUrlsReTry:       3,
+-	SubUrlsConcurrent:  20,
++	SubUrlsConcurrent:  2,
+ }
+ 
+ //go:embed config.example.yaml
+diff --git a/proxy/get.go b/proxy/get.go
+index eafe4e8..cce07c4 100644
+--- a/proxy/get.go
++++ b/proxy/get.go
+@@ -11,6 +11,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	u "net/url"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -23,6 +24,11 @@ import (
+ 	"gopkg.in/yaml.v3"
+ )
+ 
++// Limit the decompressed size before parsing an untrusted subscription or source list.
++const maxSubscriptionBytes = 4 * 1024 * 1024
++
++var errSubscriptionTooLarge = errors.New("размер подписки превышает 4 МиБ")
++
+ type subEntry struct {
+ 	url    string
+ 	source string
+@@ -39,13 +45,14 @@ func GetProxies() ([]map[string]any, error) {
+ 	}
+ 
+ 	var wg sync.WaitGroup
++	parsed := make([]bool, len(subUrls))
+ 	// Subscription-fetch concurrency is decoupled from the alive-check
+ 	// concurrency: most users want dozens of cheap HTTP fetches in parallel
+-	// even when the alive-check pool is tuned large. Falls back to 20 if
++	// even when the alive-check pool is tuned large. Falls back to 2 if
+ 	// the user hasn't set it (zero value).
+ 	subFetchConcurrency := config.GlobalConfig.SubUrlsConcurrent
+ 	if subFetchConcurrency <= 0 {
+-		subFetchConcurrency = 20
++		subFetchConcurrency = 2
+ 	}
+ 	concurrentLimit := make(chan struct{}, subFetchConcurrency) // 限制并发数
+ 
+@@ -65,7 +72,11 @@ func GetProxies() ([]map[string]any, error) {
+ 			url := e.url
+ 			data, err := GetDateFromSubs(url)
+ 			if err != nil {
+-				slog.Error("获取订阅链接错误跳过", "source", e.source, "url", url, "err", err)
++				reason := "download_failed"
++				if errors.Is(err, errSubscriptionTooLarge) {
++					reason = "size_limit"
++				}
++				slog.Warn("Не удалось загрузить подписку", "source_index", i+1, "reason", reason)
+ 				return
+ 			}
+ 
+@@ -81,10 +92,11 @@ func GetProxies() ([]map[string]any, error) {
+ 			if err != nil {
+ 				proxyList, err := convert.ConvertsV2Ray(data)
+ 				if err != nil {
+-					slog.Error("解析proxy错误", "source", e.source, "url", url, "err", err)
++					slog.Warn("Не удалось разобрать подписку", "source_index", i+1, "reason", "invalid_format")
+ 					return
+ 				}
+-				slog.Debug("获取订阅链接", "source", e.source, "url", url, "count", len(proxyList))
++				parsed[i] = true
++				slog.Debug("Подписка разобрана", "source_index", i+1, "count", len(proxyList))
+ 				local = make([]map[string]any, 0, len(proxyList))
+ 				for _, proxy := range proxyList {
+ 					// 只测试指定协议
+@@ -107,7 +119,7 @@ func GetProxies() ([]map[string]any, error) {
+ 
+ 			proxyInterface, ok := con["proxies"]
+ 			if !ok || proxyInterface == nil {
+-				slog.Error("订阅链接没有proxies", "source", e.source, "url", url)
++				slog.Warn("В подписке отсутствует список прокси", "source_index", i+1)
+ 				return
+ 			}
+ 
+@@ -115,7 +127,8 @@ func GetProxies() ([]map[string]any, error) {
+ 			if !ok {
+ 				return
+ 			}
+-			slog.Debug("获取订阅链接", "source", e.source, "url", url, "count", len(proxyList))
++			parsed[i] = true
++			slog.Debug("Подписка разобрана", "source_index", i+1, "count", len(proxyList))
+ 			local = make([]map[string]any, 0, len(proxyList))
+ 			for _, proxy := range proxyList {
+ 				if proxyMap, ok := proxy.(map[string]any); ok {
+@@ -149,6 +162,13 @@ func GetProxies() ([]map[string]any, error) {
+ 	// 等待所有工作协程完成
+ 	wg.Wait()
+ 
++	if len(subUrls) == 0 && len(config.GlobalConfig.SubUrlsRemote) > 0 {
++		return nil, errors.New("удалённые списки не дали ни одного источника")
++	}
++	if len(subUrls) > 0 && !slices.Contains(parsed, true) {
++		return nil, errors.New("ни одна подписка не разобрана")
++	}
++
+ 	// 按订阅顺序合并,保证本地订阅在前、远程订阅在后,订阅内节点顺序也保留
+ 	total := 0
+ 	for _, b := range buckets {
+@@ -179,7 +199,7 @@ func resolveSubUrls() ([]subEntry, int, int) {
+ 	if len(config.GlobalConfig.SubUrlsRemote) != 0 {
+ 		for _, d := range config.GlobalConfig.SubUrlsRemote {
+ 			if remote, err := fetchRemoteSubUrls(utils.WarpUrl(d)); err != nil {
+-				slog.Warn("获取远程订阅清单失败，已忽略", "url", d, "err", err)
++				slog.Warn("Не удалось загрузить удалённый список источников")
+ 			} else {
+ 				remoteNum += len(remote)
+ 				for _, u := range remote {
+@@ -257,7 +277,7 @@ func GetDateFromSubs(subUrl string) ([]byte, error) {
+ 	var lastErr error
+ 
+ 	transport := &http.Transport{
+-		Proxy: http.ProxyFromEnvironment,
++		Proxy:                 http.ProxyFromEnvironment,
+ 		ForceAttemptHTTP2:     true,
+ 		MaxIdleConns:          100,
+ 		IdleConnTimeout:       90 * time.Second,
+@@ -303,12 +323,19 @@ func GetDateFromSubs(subUrl string) ([]byte, error) {
+ 			continue
+ 		}
+ 
+-		body, err := io.ReadAll(resp.Body)
++		if resp.ContentLength > maxSubscriptionBytes {
++			resp.Body.Close()
++			return nil, errSubscriptionTooLarge
++		}
++		body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
+ 		resp.Body.Close()
+ 		if err != nil {
+ 			lastErr = fmt.Errorf("读取响应数据错误: %w", err)
+ 			continue
+ 		}
++		if len(body) > maxSubscriptionBytes {
++			return nil, errSubscriptionTooLarge
++		}
+ 		return body, nil
+ 	}
+ 
+diff --git a/proxy/subscription_limit_test.go b/proxy/subscription_limit_test.go
+new file mode 100644
+index 0000000..64b8a45
+--- /dev/null
++++ b/proxy/subscription_limit_test.go
+@@ -0,0 +1,47 @@
++package proxies
++
++import (
++	"bytes"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/beck-8/subs-check/config"
++)
++
++func TestSubscriptionSizeLimit(t *testing.T) {
++	previous := config.GlobalConfig.SubUrlsReTry
++	config.GlobalConfig.SubUrlsReTry = 1
++	t.Cleanup(func() { config.GlobalConfig.SubUrlsReTry = previous })
++
++	for _, kind := range []string{"at limit", "content length", "chunked"} {
++		t.Run(kind, func(t *testing.T) {
++			size := maxSubscriptionBytes
++			if kind != "at limit" {
++				size++
++			}
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++				switch kind {
++				case "content length":
++					w.Header().Set("Content-Length", "4194305")
++					w.WriteHeader(http.StatusOK)
++					return
++				case "chunked":
++					w.(http.Flusher).Flush()
++				}
++				_, _ = w.Write(bytes.Repeat([]byte("x"), size))
++			}))
++			defer server.Close()
++
++			result, err := GetDateFromSubs(server.URL)
++			if kind == "at limit" {
++				if err != nil || len(result) != size {
++					t.Fatalf("at limit: got %d bytes, error %v", len(result), err)
++				}
++			} else if !errors.Is(err, errSubscriptionTooLarge) || result != nil {
++				t.Fatalf("over limit: got %d bytes, error %v", len(result), err)
++			}
++		})
++	}
++}
+diff --git a/save/method/local.go b/save/method/local.go
+index 0f85a9e..b548843 100644
+--- a/save/method/local.go
++++ b/save/method/local.go
+@@ -12,7 +12,6 @@ import (
+ 
+ const (
+ 	outputDirName = "output"
+-	fileMode      = 0644
+ 	dirMode       = 0755
+ )
+ 
+@@ -67,7 +66,7 @@ func (ls *LocalSaver) Save(yamlData []byte, filename string) error {
+ 	// 构建文件路径并保存
+ 	filepath := filepath.Join(ls.OutputPath, filename)
+ 
+-	if err := os.WriteFile(filepath, yamlData, fileMode); err != nil {
++	if err := utils.WriteFileAtomic(filepath, yamlData); err != nil {
+ 		return fmt.Errorf("写入文件失败 [%s]: %w", filename, err)
+ 	}
+ 	slog.Info("保存本地成功", "filepath", filepath)
