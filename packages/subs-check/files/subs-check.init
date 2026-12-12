@@ -16,7 +16,13 @@ start_service() {
 }
 
 reload_service() {
-	stop
+	if service_running; then
+		if /usr/libexec/subs-check-guard; then
+			return 0
+		fi
+		# The launcher must verify all mandatory controls before restarting.
+		stop
+	fi
 	start
 }
 
