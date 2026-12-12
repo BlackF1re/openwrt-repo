@@ -1,0 +1,109 @@
+diff --git a/proxy/dedup.go b/proxy/dedup.go
+--- a/proxy/dedup.go
++++ b/proxy/dedup.go
+@@ -1,36 +1,40 @@
+-package proxies
+-
+-import (
+-	"fmt"
+-)
+-
+-func DeduplicateProxies(proxies []map[string]any) []map[string]any {
+-	seenKeys := make(map[string]bool)
+-	result := make([]map[string]any, 0, len(proxies))
+-
+-	for _, proxy := range proxies {
+-		server, _ := proxy["server"].(string)
+-		if server == "" {
+-			continue
+-		}
+-		servername, _ := proxy["servername"].(string)
+-
+-		password, _ := proxy["password"].(string)
+-		if password == "" {
+-			password, _ = proxy["uuid"].(string)
+-		}
+-
+-		sni, _ := proxy["sni"].(string)
+-
+-		network, _ := proxy["network"].(string)
+-
+-		key := fmt.Sprintf("%s:%v:%s:%s:%s:%s", server, proxy["port"], servername, password, sni, network)
+-
+-		if !seenKeys[key] {
+-			seenKeys[key] = true
+-			result = append(result, proxy)
+-		}
+-	}
+-
+-	return result
+-}
++package proxies
++
++import (
++	"crypto/sha256"
++	"encoding/json"
++)
++
++// Deduplicate only identical configurations, ignoring display and source metadata.
++// Preserve input order and retain unencodable configurations rather than drop them.
++func DeduplicateProxies(proxies []map[string]any) []map[string]any {
++	seen := make(map[[sha256.Size]byte]struct{})
++	result := make([]map[string]any, 0, len(proxies))
++	for _, proxy := range proxies {
++		server, _ := proxy["server"].(string)
++		if server == "" {
++			continue
++		}
++		config := make(map[string]any, len(proxy))
++		for k, v := range proxy {
++			switch k {
++			case "name", "sub_url", "sub_tag":
++				continue
++			default:
++				config[k] = v
++			}
++		}
++		encoded, err := json.Marshal(config)
++		if err != nil {
++			result = append(result, proxy)
++			continue
++		}
++		key := sha256.Sum256(encoded)
++		if _, ok := seen[key]; ok {
++			continue
++		}
++		seen[key] = struct{}{}
++		result = append(result, proxy)
++	}
++	return result
++}
+diff --git a/proxy/dedup_exact_test.go b/proxy/dedup_exact_test.go
+new file mode 100644
+--- /dev/null
++++ b/proxy/dedup_exact_test.go
+@@ -0,0 +1,24 @@
++package proxies
++
++import "testing"
++
++func TestExactConfigDedup(t *testing.T) {
++	base := map[string]any{"name":"a", "type":"vless", "server":"example.com", "port":443, "uuid":"id", "tls":true, "network":"ws", "ws-opts":map[string]any{"path":"/a"}}
++	copyNode := func() map[string]any {
++		n := make(map[string]any, len(base))
++		for k, v := range base { n[k] = v }
++		return n
++	}
++	duplicate := copyNode()
++	duplicate["name"], duplicate["sub_url"], duplicate["sub_tag"] = "b", "other", "tag"
++	otherPath := copyNode()
++	otherPath["ws-opts"] = map[string]any{"path":"/b"}
++	otherProtocol := copyNode()
++	otherProtocol["type"] = "vmess"
++	otherTLS := copyNode()
++	otherTLS["tls"] = false
++	got := DeduplicateProxies([]map[string]any{base, duplicate, otherPath, otherProtocol, otherTLS})
++	if len(got) != 4 || got[0]["name"] != "a" {
++		t.Fatalf("expected four distinct configs in input order; got %v", got)
++	}
++}

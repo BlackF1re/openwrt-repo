@@ -1,0 +1,53 @@
+diff --git a/proxy/get.go b/proxy/get.go
+--- a/proxy/get.go
++++ b/proxy/get.go
+@@ -5,5 +5,4 @@
+ 	"bytes"
+ 	"context"
+-	"crypto/tls"
+ 	"errors"
+ 	"fmt"
+@@ -260,7 +259,4 @@
+ 	transport := &http.Transport{
+ 		Proxy: http.ProxyFromEnvironment,
+-		TLSClientConfig: &tls.Config{
+-			InsecureSkipVerify: true,
+-		},
+ 		ForceAttemptHTTP2:     true,
+ 		MaxIdleConns:          100,
+@@ -269,5 +265,6 @@
+ 		ExpectContinueTimeout: 1 * time.Second,
+ 	}
+-	// Route DNS through the configured mihomo resolver so subscription domains aren't leaked to system DNS.
++	defer transport.CloseIdleConnections()
++	// Route DNS through the configured mihomo resolver so subscription domains aren't leaked to system DNS.
+ 	// Only when user enabled custom DNS — keeps default behavior unchanged for existing users.
+ 	if config.GlobalConfig.DNS.Enable {
+diff --git a/proxy/subscription_tls_test.go b/proxy/subscription_tls_test.go
+new file mode 100644
+--- /dev/null
++++ b/proxy/subscription_tls_test.go
+@@ -0,0 +1,23 @@
++package proxies
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/beck-8/subs-check/config"
++)
++
++func TestSubscriptionRejectsUntrustedTLS(t *testing.T) {
++	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("proxies: []"))
++	}))
++	defer srv.Close()
++	c := config.GlobalConfig
++	oldRetry, oldDNS := c.SubUrlsReTry, c.DNS.Enable
++	c.SubUrlsReTry, c.DNS.Enable = 1, false
++	defer func() { c.SubUrlsReTry, c.DNS.Enable = oldRetry, oldDNS }()
++	if _, err := GetDateFromSubs(srv.URL); err == nil {
++		t.Fatal("untrusted TLS certificate accepted")
++	}
++}
