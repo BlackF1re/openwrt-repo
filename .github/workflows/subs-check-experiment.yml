@@ -1,0 +1,37 @@
+name: Experimental subs-check MIPS build
+on:
+  push:
+    branches: [feature/subs-check]
+    paths:
+      - 'packages/subs-check/**'
+      - '.github/workflows/subs-check-experiment.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Build pinned upstream with local patches
+        run: bash packages/subs-check/build.sh "$RUNNER_TEMP/subs-check"
+      - name: Inspect and smoke-test MIPS binary
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          readelf -h "$RUNNER_TEMP/subs-check/subs-check"
+          readelf -h "$RUNNER_TEMP/subs-check/subs-check" | grep -q 'little endian'
+          readelf -h "$RUNNER_TEMP/subs-check/subs-check" | grep -q 'MIPS'
+          timeout 30s qemu-mipsel "$RUNNER_TEMP/subs-check/subs-check" -h
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: subs-check-mipsle-experimental
+          path: ${{ runner.temp }}/subs-check/
+          if-no-files-found: error
+          retention-days: 7
