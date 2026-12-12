@@ -192,7 +192,10 @@ class Publisher(BaseHTTPRequestHandler):
             body = (generation / label).read_bytes()
         except FileNotFoundError:
             return self.reply(404)
-        return self.reply(200, body, headers=(("X-Subs-Check-Checked-At", stamp),))
+        headers = [("X-Subs-Check-Checked-At", stamp)]
+        if match[3] is None:
+            headers.append(("profile-update-interval", "1"))
+        return self.reply(200, body, headers=headers)
 
     do_HEAD = do_GET
 
