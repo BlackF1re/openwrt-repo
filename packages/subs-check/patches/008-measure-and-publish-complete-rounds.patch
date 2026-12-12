@@ -1,0 +1,1394 @@
+diff --git a/app/app.go b/app/app.go
+index 87c200a..a726894 100644
+--- a/app/app.go
++++ b/app/app.go
+@@ -205,7 +205,10 @@ func (app *App) triggerCheck() {
+ 	}
+ 	defer app.checking.Store(false)
+ 
+-	if err := app.checkProxies(); err != nil {
++	run := save.BeginRun()
++	nodeCount, err := app.checkProxies()
++	run.Finish(nodeCount, err)
++	if err != nil {
+ 		slog.Error("Проверка завершилась ошибкой", "error", err)
+ 	}
+ 
+@@ -227,7 +230,7 @@ func (app *App) triggerCheck() {
+ }
+ 
+ // checkProxies 执行代理检测
+-func (app *App) checkProxies() error {
++func (app *App) checkProxies() (int, error) {
+ 	slog.Info("开始准备检测代理", "进度展示", config.GlobalConfig.PrintProgress)
+ 
+ 	// 加载历史可用节点到待测队列
+@@ -239,15 +242,17 @@ func (app *App) checkProxies() error {
+ 
+ 	results, err := check.Check()
+ 	if err != nil {
+-		return fmt.Errorf("检测代理失败: %w", err)
++		return 0, fmt.Errorf("检测代理失败: %w", err)
+ 	}
+ 	slog.Info("检测完成")
+-	save.SaveConfig(results)
++	if err := save.SaveConfig(results); err != nil {
++		return 0, err
++	}
+ 	utils.SendNotify(len(results))
+ 	utils.UpdateSubs()
+ 
+ 	// 执行回调脚本
+ 	utils.ExecuteCallback(len(results))
+ 
+-	return nil
++	return len(results), nil
+ }
+diff --git a/app/server.go b/app/server.go
+index dbcd125..17cb29a 100644
+--- a/app/server.go
++++ b/app/server.go
+@@ -19,6 +19,7 @@ import (
+ 	"github.com/beck-8/subs-check/export"
+ 	"github.com/beck-8/subs-check/save"
+ 	"github.com/beck-8/subs-check/save/method"
++	"github.com/beck-8/subs-check/utils"
+ 	"github.com/gin-contrib/pprof"
+ 	"github.com/gin-gonic/gin"
+ 	"gopkg.in/yaml.v3"
+@@ -288,7 +289,7 @@ func (app *App) updateConfig(c *gin.Context) {
+ 	}
+ 
+ 	// 写入新配置
+-	if err := os.WriteFile(app.configPath, []byte(req.Content), 0644); err != nil {
++	if err := utils.WriteFileAtomic(app.configPath, []byte(req.Content)); err != nil {
+ 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("保存配置文件失败: %v", err)})
+ 		return
+ 	}
+@@ -316,6 +317,10 @@ func (app *App) getStatus(c *gin.Context) {
+ 		"speedDone":  check.SpeedDone.Load(),
+ 		"speedPass":  check.SpeedOk.Load(),
+ 	}
++	lastRun, _ := save.ReadRunStatus()
++	if lastRun.State == "running" && !app.checking.Load() {
++		lastRun.State = "interrupted"
++	}
+ 	c.JSON(http.StatusOK, gin.H{
+ 		"checking":     app.checking.Load(),
+ 		"proxyCount":   check.ProxyCount.Load(),
+@@ -325,6 +330,7 @@ func (app *App) getStatus(c *gin.Context) {
+ 		"phaseResults": phaseResults,
+ 		"pipeline":     pipeline,
+ 		"hasSpeedTest": config.GlobalConfig.SpeedTestUrl != "",
++		"lastRun":      lastRun,
+ 	})
+ }
+ 
+diff --git a/check/check.go b/check/check.go
+index e05740d..9cdb845 100644
+--- a/check/check.go
++++ b/check/check.go
+@@ -2,17 +2,23 @@ package check
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
++	"errors"
+ 	"fmt"
++	"io"
+ 	"log/slog"
+ 	"math"
+ 	"math/rand/v2"
+ 	"net"
+ 	"net/http"
++	"net/url"
+ 	"os"
+ 	"regexp"
+ 	"strconv"
++	"strings"
+ 	"sync"
+ 	"sync/atomic"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/beck-8/subs-check/check/platform"
+@@ -26,26 +32,30 @@ import (
+ 
+ // Result 存储节点检测结果
+ type Result struct {
+-	Proxy      map[string]any
+-	Openai     *platform.OpenAIResult
+-	Youtube    string
+-	Netflix    *platform.NetflixResult
+-	Google     bool
+-	Cloudflare bool
+-	Disney     *platform.DisneyResult
+-	Gemini     string
+-	TikTok     string
+-	Claude     string
+-	Spotify    string
+-	IP         string
+-	IPRisk     string
+-	Country    string
+-	Speed      int // KB/s, 0 表示未测速或测速未通过
++	SourceID      string
++	Proxy         map[string]any
++	Openai        *platform.OpenAIResult
++	Youtube       string
++	Netflix       *platform.NetflixResult
++	Google        bool
++	Cloudflare    bool
++	Disney        *platform.DisneyResult
++	Gemini        string
++	TikTok        string
++	Claude        string
++	Spotify       string
++	IP            string
++	IPRisk        string
++	Country       string
++	Speed         int // KB/s
++	SpeedMeasured bool
++	Latency       time.Duration
+ }
+ 
+ // aliveResult 存活检测通过的中间结果
+ type aliveResult struct {
+-	Proxy map[string]any
++	Proxy   map[string]any
++	Latency time.Duration
+ }
+ 
+ // ProxyChecker 处理代理检测的主要结构体
+@@ -73,7 +83,7 @@ var (
+ 	MediaDone    atomic.Uint32 // checkMedia completions (pass-through, never drops)
+ 	FilterPassed atomic.Uint32 // items that matched the filter and entered speed/collector
+ 	SpeedDone    atomic.Uint32 // checkSpeed completions (pass + fail)
+-	SpeedOk      atomic.Uint32 // checkSpeed passes (also equals collector input when hasSpeedTest)
++	SpeedOk      atomic.Uint32 // measurements that meet min-speed
+ )
+ 
+ // PhaseResult 保存单个阶段的最终结果
+@@ -165,6 +175,10 @@ func effectiveConcurrency(phaseConcurrency, fallback, itemCount int) int {
+ 
+ // Check 执行代理检测的主函数
+ func Check() ([]Result, error) {
++	probe, err := url.Parse(config.GlobalConfig.AliveTestUrl)
++	if err != nil || probe.Scheme != "https" || probe.Hostname() == "" || probe.User != nil {
++		return nil, fmt.Errorf("alive-test-url должен быть HTTPS-адресом без учётных данных")
++	}
+ 	proxyutils.ResetRenameCounter()
+ 
+ 	ProxyCount.Store(0)
+@@ -337,6 +351,10 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, error) {
+ 	}
+ 	Phase.Store(0)
+ 
++	if !limitHit && ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++
+ 	slog.Info(fmt.Sprintf("存活节点数量: %d", aliveOk))
+ 	if len(patterns) > 0 {
+ 		slog.Info(fmt.Sprintf("过滤前节点数量: %d, 过滤后节点数量: %d", mediaDone, filterPassed))
+@@ -492,9 +510,7 @@ func (pc *ProxyChecker) startMediaWorkers(
+ }
+ 
+ // startSpeedWorkers spawns n speed-test workers.
+-// Last stage before the collector: items that pass min-speed are sent
+-// unconditionally so an item classified as "good" is never dropped at
+-// the final hop, even if cancel fires between SpeedOk.Add and the send.
++// All eligible items reach the collector. Speed is independent of liveness.
+ // ctx.Err is only checked at the top of the loop to avoid starting a
+ // fresh ~10s speed test once we've already tripped SuccessLimit.
+ //
+@@ -511,13 +527,12 @@ func (pc *ProxyChecker) startSpeedWorkers(ctx context.Context, n int, in <-chan
+ 				if ctx.Err() != nil {
+ 					return
+ 				}
+-				updated := pc.checkSpeed(item.r, speedTestURL)
++				pc.checkSpeed(&item.r, speedTestURL)
+ 				SpeedDone.Add(1)
+-				if updated == nil {
+-					continue
++				if item.r.SpeedMeasured && item.r.Speed >= config.GlobalConfig.MinSpeed {
++					SpeedOk.Add(1)
+ 				}
+-				SpeedOk.Add(1)
+-				out <- pipelineItem{idx: item.idx, r: *updated}
++				out <- item
+ 			}
+ 		}()
+ 	}
+@@ -536,50 +551,49 @@ func (pc *ProxyChecker) checkAlive(proxy map[string]any) *aliveResult {
+ 	}
+ 	defer httpClient.Close()
+ 
++	httpClient.Client.CheckRedirect = func(*http.Request, []*http.Request) error {
++		return http.ErrUseLastResponse
++	}
++	started := time.Now()
+ 	alive, err := platform.CheckAlive(httpClient.Client)
+ 	if err != nil {
+-		slog.Debug("alive check failed", "type", proxy["type"], "name", proxy["name"], "err", err)
++		slog.Debug("alive check failed", "type", proxy["type"], "reason", probeFailure(err))
+ 		return nil
+ 	}
+ 	if !alive {
+-		slog.Debug("alive check failed: non-2xx HTTP status", "type", proxy["type"], "name", proxy["name"])
++		slog.Debug("alive check failed: non-2xx HTTP status", "type", proxy["type"])
+ 		return nil
+ 	}
+ 
+-	return &aliveResult{Proxy: proxy}
++	return &aliveResult{Proxy: proxy, Latency: time.Since(started)}
+ }
+ 
+-// checkSpeed 对已有的 Result 执行测速。
+-// 通过 min-speed 的节点填充 r.Speed 并返回;未通过的返回 nil。
+-// 不修改 proxy["name"]。
+-// speedTestURL 由调用方在流水线启动时冻结的快照,避免 config 热重载
+-// 把 URL 置空后把当前这一轮的所有测速请求打穿(no host error)。
+-func (pc *ProxyChecker) checkSpeed(r Result, speedTestURL string) *Result {
++// checkSpeed attaches a measurement when the speed test succeeds.
++func (pc *ProxyChecker) checkSpeed(r *Result, speedTestURL string) {
+ 	if os.Getenv("SUB_CHECK_SKIP") != "" {
+-		r.Speed = 0
+-		return &r
++		return
+ 	}
+ 
+ 	httpClient := CreateClient(r.Proxy)
+ 	if httpClient == nil {
+-		return nil
++		return
+ 	}
+ 	defer httpClient.Close()
+ 
+ 	speed, _, err := platform.CheckSpeed(httpClient.Client, Bucket, httpClient.BytesRead, speedTestURL)
+-	if err != nil || speed < config.GlobalConfig.MinSpeed {
+-		return nil
++	if err != nil {
++		return
+ 	}
+ 
+ 	r.Speed = speed
+-	return &r
++	r.SpeedMeasured = true
+ }
+ 
+ // checkMedia 执行流媒体检测和必要的国家查询。
+ // 不会丢弃节点,不会修改 proxy["name"];检测结果写入 Result 的结构化字段。
+ // Counter updates are owned by the caller (media pipeline worker).
+ func (pc *ProxyChecker) checkMedia(a aliveResult) *Result {
+-	res := &Result{Proxy: a.Proxy}
++	res := &Result{Proxy: a.Proxy, Latency: a.Latency}
+ 
+ 	if os.Getenv("SUB_CHECK_SKIP") != "" {
+ 		return res
+@@ -591,6 +605,7 @@ func (pc *ProxyChecker) checkMedia(a aliveResult) *Result {
+ 	}
+ 	defer httpClient.Close()
+ 
++	res.Country, res.IP = proxyutils.GetProxyCountry(httpClient.Client)
+ 	if config.GlobalConfig.MediaCheck {
+ 		mediaTimeout := config.GlobalConfig.MediaCheckTimeout
+ 		if mediaTimeout <= 0 {
+@@ -661,17 +676,14 @@ func (pc *ProxyChecker) checkMedia(a aliveResult) *Result {
+ 				mediaWg.Add(1)
+ 				go func() {
+ 					defer mediaWg.Done()
+-					country, ip := proxyutils.GetProxyCountry(mediaClient)
+-					if ip == "" {
++					if res.IP == "" {
+ 						return
+ 					}
+-					res.IP = ip
+-					res.Country = country
+-					risk, err := platform.CheckIPRisk(mediaClient, ip)
++					risk, err := platform.CheckIPRisk(mediaClient, res.IP)
+ 					if err == nil {
+ 						res.IPRisk = risk
+ 					} else {
+-						slog.Debug(fmt.Sprintf("查询IP风险失败: %v", err))
++						slog.Debug("Не удалось проверить ограничения выходного IP")
+ 					}
+ 				}()
+ 			case "tiktok":
+@@ -687,12 +699,6 @@ func (pc *ProxyChecker) checkMedia(a aliveResult) *Result {
+ 		mediaWg.Wait()
+ 	}
+ 
+-	// 如果没有通过 iprisk 得到 Country，而 RenameNode 开启，则显式查一次国家
+-	if res.Country == "" && config.GlobalConfig.RenameNode {
+-		country, _ := proxyutils.GetProxyCountry(httpClient.Client)
+-		res.Country = country
+-	}
+-
+ 	return res
+ }
+ 
+@@ -759,12 +765,14 @@ func (pc *ProxyChecker) checkSubscriptionSuccessRate(allProxies []map[string]any
+ 	}
+ 
+ 	// 统计成功节点的订阅来源
+-	for _, result := range pc.results {
++	for i := range pc.results {
++		result := &pc.results[i]
+ 		if result.Proxy != nil {
+ 			if subUrl, ok := result.Proxy["sub_url"].(string); ok {
+ 				stats := subStats[subUrl]
+ 				stats.success++
+ 				subStats[subUrl] = stats
++				result.SourceID = sourceID(subUrl)
+ 			}
+ 			delete(result.Proxy, "sub_url")
+ 			// 可以保持127.0.0.1:8199/sub/all.yaml中的节点tag
+@@ -783,12 +791,12 @@ func (pc *ProxyChecker) checkSubscriptionSuccessRate(allProxies []map[string]any
+ 
+ 			// 如果成功率低于x，发出警告
+ 			if successRate < config.GlobalConfig.SuccessRate {
+-				slog.Warn(fmt.Sprintf("订阅成功率过低: %s", subUrl),
++				slog.Warn("Низкая доля рабочих узлов", "source_id", sourceID(subUrl),
+ 					"总节点数", stats.total,
+ 					"成功节点数", stats.success,
+ 					"成功占比", fmt.Sprintf("%.2f%%", successRate*100))
+ 			} else {
+-				slog.Debug(fmt.Sprintf("订阅节点统计: %s", subUrl),
++				slog.Debug("Статистика подписки", "source_id", sourceID(subUrl),
+ 					"总节点数", stats.total,
+ 					"成功节点数", stats.success,
+ 					"成功占比", fmt.Sprintf("%.2f%%", successRate*100))
+@@ -797,6 +805,36 @@ func (pc *ProxyChecker) checkSubscriptionSuccessRate(allProxies []map[string]any
+ 	}
+ }
+ 
++func sourceID(rawURL string) string {
++	sum := sha256.Sum256([]byte(rawURL))
++	return fmt.Sprintf("%x", sum[:12])
++}
++
++func probeFailure(err error) string {
++	var dns *net.DNSError
++	switch {
++	case errors.As(err, &dns):
++		return "dns"
++	case errors.Is(err, context.DeadlineExceeded):
++		return "timeout"
++	case errors.Is(err, syscall.ECONNREFUSED):
++		return "connection_refused"
++	case errors.Is(err, syscall.ECONNRESET):
++		return "connection_reset"
++	case errors.Is(err, io.EOF):
++		return "eof"
++	}
++	detail := err.Error()
++	switch {
++	case strings.Contains(detail, "unexpected HTTP status:"):
++		return "http_status"
++	case strings.Contains(detail, "tls:") || strings.Contains(detail, "x509:"):
++		return "tls"
++	default:
++		return "connection"
++	}
++}
++
+ // statsConn wraps net.Conn to count bytes read and apply rate limiting
+ type statsConn struct {
+ 	net.Conn
+@@ -829,7 +867,14 @@ type ProxyClient struct {
+ func CreateClient(mapping map[string]any) *ProxyClient {
+ 	proxy, err := adapter.ParseProxy(mapping)
+ 	if err != nil {
+-		slog.Debug("创建mihomo Client失败", "proxy", mapping["name"], "err", err)
++		reason := "invalid_configuration"
++		switch {
++		case strings.Contains(err.Error(), "unknown method"):
++			reason = "unknown_cipher"
++		case strings.Contains(err.Error(), "REALITY requires TLS"):
++			reason = "reality_without_tls"
++		}
++		slog.Debug("Не удалось создать клиент Mihomo", "type", mapping["type"], "reason", reason)
+ 		return nil
+ 	}
+ 
+diff --git a/check/pipeline_test.go b/check/pipeline_test.go
+index deb5bbe..0f8b088 100644
+--- a/check/pipeline_test.go
++++ b/check/pipeline_test.go
+@@ -1,12 +1,35 @@
+ package check
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"testing"
+ 
+ 	"github.com/beck-8/subs-check/config"
+ )
+ 
++func TestSpeedFailureKeepsAliveNode(t *testing.T) {
++	t.Setenv("SUB_CHECK_SKIP", "")
++	SpeedDone.Store(0)
++	SpeedOk.Store(0)
++	input := make(chan pipelineItem, 1)
++	output := make(chan pipelineItem, 1)
++	input <- pipelineItem{idx: 7, r: Result{Proxy: map[string]any{"type": "unknown-test-type"}}}
++	close(input)
++
++	pc := &ProxyChecker{}
++	pc.startSpeedWorkers(context.Background(), 1, input, output, "https://example.invalid/").Wait()
++	close(output)
++
++	item, ok := <-output
++	if !ok || item.idx != 7 || item.r.SpeedMeasured {
++		t.Fatalf("expected original node without a speed measurement, got %+v (present=%t)", item, ok)
++	}
++	if SpeedDone.Load() != 1 || SpeedOk.Load() != 0 {
++		t.Fatal("failed measurement should count as attempted only")
++	}
++}
++
+ // makePipelineProxies returns n stub proxies; the numeric index is
+ // encoded in the "name" field so the collector's output order can
+ // be verified end-to-end.
+diff --git a/config/config.example.yaml b/config/config.example.yaml
+index 7d28fd1..07ddc11 100644
+--- a/config/config.example.yaml
++++ b/config/config.example.yaml
+@@ -32,7 +32,7 @@ success-limit: 0
+ timeout: 5000
+ # 延迟测试URL
+ # 一些高级用法需要自己摸索，比如想要拒绝某些CF类节点，可将url替换为https://www.cloudflare.com
+-alive-test-url: http://gstatic.com/generate_204
++alive-test-url: https://cp.cloudflare.com/generate_204
+ # 测速地址(注意 并发数*节点速度<最大网速 否则测速结果不准确)
+ # 尽量不要使用Speedtest，Cloudflare提供的下载链接，因为很多节点屏蔽测速网站
+ # 如果找不到稳定的测速地址，可以自建测速地址
+@@ -207,7 +207,7 @@ s3-bucket-lookup: "auto"
+ # 重试次数(获取订阅失败后重试次数)
+ sub-urls-retry: 3
+ # 订阅下载并发数(控制同时拉取多少个订阅链接)
+-sub-urls-concurrent: 20
++sub-urls-concurrent: 2
+ # 获取订阅时使用的UA；如果设置random将会使用随机UA获取订阅
+ # sub-urls-get-ua: "random"
+ sub-urls-get-ua: "clash.meta (https://github.com/beck-8/subs-check)"
+diff --git a/config/config.go b/config/config.go
+index 985ca8b..1b8c442 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -90,7 +90,7 @@ var GlobalConfig = &Config{
+ 	MediaCheckTimeout:  10,
+ 	Platforms:          []string{"openai", "youtube", "netflix", "disney", "gemini", "iprisk"},
+ 	DownloadMB:         20,
+-	AliveTestUrl:       "http://gstatic.com/generate_204",
++	AliveTestUrl:       "https://cp.cloudflare.com/generate_204",
+ 	SubUrlsGetUA:       "clash.meta (https://github.com/beck-8/subs-check)",
+ 	SubUrlsReTry:       3,
+ 	SubUrlsConcurrent:  2,
+diff --git a/proxy/dedup.go b/proxy/dedup.go
+index efe52a7..3c1ffff 100644
+--- a/proxy/dedup.go
++++ b/proxy/dedup.go
+@@ -2,6 +2,7 @@ package proxies
+ 
+ import (
+ 	"crypto/sha256"
++	"encoding/hex"
+ 	"encoding/json"
+ )
+ 
+@@ -15,21 +16,11 @@ func DeduplicateProxies(proxies []map[string]any) []map[string]any {
+ 		if server == "" {
+ 			continue
+ 		}
+-		config := make(map[string]any, len(proxy))
+-		for k, v := range proxy {
+-			switch k {
+-			case "name", "sub_url", "sub_tag":
+-				continue
+-			default:
+-				config[k] = v
+-			}
+-		}
+-		encoded, err := json.Marshal(config)
++		key, err := fingerprint(proxy)
+ 		if err != nil {
+ 			result = append(result, proxy)
+ 			continue
+ 		}
+-		key := sha256.Sum256(encoded)
+ 		if _, ok := seen[key]; ok {
+ 			continue
+ 		}
+@@ -38,3 +29,29 @@ func DeduplicateProxies(proxies []map[string]any) []map[string]any {
+ 	}
+ 	return result
+ }
++
++// ConfigID identifies a connection configuration independently of its name and source.
++func ConfigID(proxy map[string]any) string {
++	sum, err := fingerprint(proxy)
++	if err != nil {
++		return ""
++	}
++	return hex.EncodeToString(sum[:])
++}
++
++func fingerprint(proxy map[string]any) ([sha256.Size]byte, error) {
++	config := make(map[string]any, len(proxy))
++	for key, value := range proxy {
++		switch key {
++		case "name", "sub_url", "sub_tag":
++			continue
++		default:
++			config[key] = value
++		}
++	}
++	encoded, err := json.Marshal(config)
++	if err != nil {
++		return [sha256.Size]byte{}, err
++	}
++	return sha256.Sum256(encoded), nil
++}
+diff --git a/proxy/dedup_exact_test.go b/proxy/dedup_exact_test.go
+index f75909e..2f50eb9 100644
+--- a/proxy/dedup_exact_test.go
++++ b/proxy/dedup_exact_test.go
+@@ -1,18 +1,43 @@
+ package proxies
+ 
+-import "testing"
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/common/convert"
++)
++
++func TestConvertedWebSocketFingerprintIsStable(t *testing.T) {
++	uri := []byte("vless://00000000-0000-4000-8000-000000000001@proxy.example:443?encryption=none&type=ws&host=ws.example&path=%2Fws&security=tls#test")
++	var first string
++	for range 16 {
++		proxies, err := convert.ConvertsV2Ray(uri)
++		if err != nil || len(proxies) != 1 {
++			t.Fatalf("expected one proxy from URI, got %d: %v", len(proxies), err)
++		}
++		normalizeConvertedURI(proxies[0])
++		id := ConfigID(proxies[0])
++		if first == "" {
++			first = id
++		}
++		if id == "" || id != first {
++			t.Fatalf("unstable fingerprint: %q", id)
++		}
++	}
++}
+ 
+ func TestExactConfigDedup(t *testing.T) {
+-	base := map[string]any{"name":"a", "type":"vless", "server":"example.com", "port":443, "uuid":"id", "tls":true, "network":"ws", "ws-opts":map[string]any{"path":"/a"}}
++	base := map[string]any{"name": "a", "type": "vless", "server": "example.com", "port": 443, "uuid": "id", "tls": true, "network": "ws", "ws-opts": map[string]any{"path": "/a"}}
+ 	copyNode := func() map[string]any {
+ 		n := make(map[string]any, len(base))
+-		for k, v := range base { n[k] = v }
++		for k, v := range base {
++			n[k] = v
++		}
+ 		return n
+ 	}
+ 	duplicate := copyNode()
+ 	duplicate["name"], duplicate["sub_url"], duplicate["sub_tag"] = "b", "other", "tag"
+ 	otherPath := copyNode()
+-	otherPath["ws-opts"] = map[string]any{"path":"/b"}
++	otherPath["ws-opts"] = map[string]any{"path": "/b"}
+ 	otherProtocol := copyNode()
+ 	otherProtocol["type"] = "vmess"
+ 	otherTLS := copyNode()
+diff --git a/proxy/get.go b/proxy/get.go
+index cce07c4..3a9f1a2 100644
+--- a/proxy/get.go
++++ b/proxy/get.go
+@@ -29,6 +29,19 @@ const maxSubscriptionBytes = 4 * 1024 * 1024
+ 
+ var errSubscriptionTooLarge = errors.New("размер подписки превышает 4 МиБ")
+ 
++// The pinned URI converter inserts a random WebSocket User-Agent for these
++// protocols. YAML input can carry explicit headers and bypasses this step.
++func normalizeConvertedURI(proxy map[string]any) {
++	switch proxy["type"] {
++	case "vless", "vmess", "trojan":
++		options, _ := proxy["ws-opts"].(map[string]any)
++		headers, _ := options["headers"].(map[string]any)
++		if _, ok := headers["User-Agent"]; ok {
++			headers["User-Agent"] = "Mozilla/5.0"
++		}
++	}
++}
++
+ type subEntry struct {
+ 	url    string
+ 	source string
+@@ -99,6 +112,7 @@ func GetProxies() ([]map[string]any, error) {
+ 				slog.Debug("Подписка разобрана", "source_index", i+1, "count", len(proxyList))
+ 				local = make([]map[string]any, 0, len(proxyList))
+ 				for _, proxy := range proxyList {
++					normalizeConvertedURI(proxy)
+ 					// 只测试指定协议
+ 					if t, ok := proxy["type"].(string); ok {
+ 						if len(config.GlobalConfig.NodeType) > 0 && !lo.Contains(config.GlobalConfig.NodeType, t) {
+diff --git a/proxy/info.go b/proxy/info.go
+index 479c46a..8a036f2 100644
+--- a/proxy/info.go
++++ b/proxy/info.go
+@@ -1,264 +1,85 @@
+ package proxies
+ 
+ import (
++	"context"
+ 	"encoding/json"
+-	"fmt"
+ 	"io"
+ 	"net/http"
++	"net/netip"
+ 	"strings"
+-	"sync"
+-
+-	"log/slog"
+-
+-	"github.com/metacubex/mihomo/common/convert"
++	"time"
+ )
+ 
+-type geoResult struct {
+-	loc string
+-	ip  string
+-}
+-
+-// 这里需要一个不限流的ipv4的非CF的API
+-// 因为ipv6在数据库中没有记载时会变成US。
+-// 不能用CF的API是因为我们要保留CF的节点（无proxyip的）
+-// GetProxyCountry 并行请求所有 IP 查询端点，按优先级返回最优结果
+-func GetProxyCountry(httpClient *http.Client) (loc string, ip string) {
+-	// 顺序代表优先级，索引越小质量越高
+-	checkers := []func(*http.Client) (string, string){
+-		GetMe, GetIpinfo, GetCFProxy, GetEdgeOneProxy,
+-	}
+-
+-	results := make([]geoResult, len(checkers))
+-	var wg sync.WaitGroup
+-
+-	for idx, fn := range checkers {
+-		wg.Add(1)
+-		go func(i int, f func(*http.Client) (string, string)) {
+-			defer wg.Done()
+-			l, p := f(httpClient)
+-			results[i] = geoResult{l, p}
+-		}(idx, fn)
+-	}
+-
+-	wg.Wait()
+-
+-	// 按优先级返回第一个成功的结果
+-	for _, res := range results {
+-		if res.loc != "" && res.ip != "" {
+-			return res.loc, res.ip
+-		}
+-	}
+-	return
+-}
+-
+-// GetEdgeOneProxy 通过腾讯 EdgeOne 获取地理位置
+-func GetEdgeOneProxy(httpClient *http.Client) (loc string, ip string) {
+-	type GeoResponse struct {
+-		Eo struct {
+-			Geo struct {
+-				CountryCodeAlpha2 string `json:"countryCodeAlpha2"`
+-			} `json:"geo"`
+-			ClientIp string `json:"clientIp"`
+-		} `json:"eo"`
+-	}
+-
+-	url := "https://functions-geolocation.edgeone.app/geo"
+-	req, err := http.NewRequest("GET", url, nil)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("创建请求失败: %s", err))
+-		return
+-	}
+-	req.Header.Set("User-Agent", convert.RandUserAgent())
+-	resp, err := httpClient.Do(req)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("edgeone获取节点位置失败: %s", err))
+-		return
+-	}
+-	defer resp.Body.Close()
+-
+-	if resp.StatusCode != http.StatusOK {
+-		slog.Debug(fmt.Sprintf("edgeone返回非200状态码: %v", resp.StatusCode))
+-		return
+-	}
+-
+-	body, err := io.ReadAll(resp.Body)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("edgeone读取节点位置失败: %s", err))
+-		return
+-	}
+-
+-	var eo GeoResponse
+-	err = json.Unmarshal(body, &eo)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("解析edgeone JSON 失败: %v", err))
+-		return
+-	}
+-
+-	return eo.Eo.Geo.CountryCodeAlpha2, eo.Eo.ClientIp
+-}
+-
+-// GetCFProxy 通过 Cloudflare cdn-cgi/trace 获取地理位置
+-// 局限：CF 节点需要 proxyip 落地才能访问套 CF 的网站，trace 返回的是 proxyip 落地位置而非节点真实出口位置
+-func GetCFProxy(httpClient *http.Client) (loc string, ip string) {
+-	url := "https://www.cloudflare.com/cdn-cgi/trace"
+-	req, err := http.NewRequest("GET", url, nil)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("创建请求失败: %s", err))
+-		return
+-	}
+-	req.Header.Set("User-Agent", convert.RandUserAgent())
+-	resp, err := httpClient.Do(req)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("cf获取节点位置失败: %s", err))
+-		return
+-	}
+-	defer resp.Body.Close()
+-
+-	if resp.StatusCode != http.StatusOK {
+-		slog.Debug(fmt.Sprintf("cf返回非200状态码: %v", resp.StatusCode))
+-		return
+-	}
+-
+-	body, err := io.ReadAll(resp.Body)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("cf读取节点位置失败: %s", err))
+-		return
+-	}
+-
+-	// Parse the response text to find loc=XX
+-	for _, line := range strings.Split(string(body), "\n") {
+-		if strings.HasPrefix(line, "loc=") {
+-			loc = strings.TrimPrefix(line, "loc=")
+-		}
+-		if strings.HasPrefix(line, "ip=") {
+-			ip = strings.TrimPrefix(line, "ip=")
+-		}
++// GetProxyCountry measures the address seen by an HTTPS endpoint reached
++// through the same proxy as the liveness check.
++func GetProxyCountry(httpClient *http.Client) (country, ip string) {
++	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
++	defer cancel()
++	client := *httpClient
++	client.CheckRedirect = func(*http.Request, []*http.Request) error {
++		return http.ErrUseLastResponse
+ 	}
+-	return
+-}
+ 
+-// GetIPSB 通过 ip.sb 获取地理位置
+-func GetIPSB(httpClient *http.Client) (loc string, ip string) {
+-	type GeoIPData struct {
++	primaryCtx, stopPrimary := context.WithTimeout(ctx, 3*time.Second)
++	body := readGeo(primaryCtx, &client, "https://api.ip.sb/geoip")
++	stopPrimary()
++	var geo struct {
+ 		IP      string `json:"ip"`
+ 		Country string `json:"country_code"`
+ 	}
+-
+-	url := "https://api.ip.sb/geoip"
+-	req, err := http.NewRequest("GET", url, nil)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("创建请求失败: %s", err))
+-		return
+-	}
+-	req.Header.Set("User-Agent", convert.RandUserAgent())
+-	resp, err := httpClient.Do(req)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("ip.sb获取节点位置失败: %s", err))
+-		return
+-	}
+-	defer resp.Body.Close()
+-
+-	if resp.StatusCode != http.StatusOK {
+-		slog.Debug(fmt.Sprintf("ip.sb返回非200状态码: %v", resp.StatusCode))
+-		return
+-	}
+-
+-	body, err := io.ReadAll(resp.Body)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("ip.sb读取节点位置失败: %s", err))
+-		return
++	if json.Unmarshal(body, &geo) == nil {
++		if country, ip := normalizeGeo(geo.Country, geo.IP); ip != "" {
++			return country, ip
++		}
+ 	}
+ 
+-	var geo GeoIPData
+-	err = json.Unmarshal(body, &geo)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("解析ip.sb JSON 失败: %v", err))
+-		return
++	body = readGeo(ctx, &client, "https://www.cloudflare.com/cdn-cgi/trace")
++	for line := range strings.SplitSeq(string(body), "\n") {
++		key, value, _ := strings.Cut(line, "=")
++		switch key {
++		case "ip":
++			ip = value
++		case "loc":
++			country = value
++		}
+ 	}
+-
+-	return geo.Country, geo.IP
++	return normalizeGeo(country, ip)
+ }
+ 
+-func GetMe(httpClient *http.Client) (loc string, ip string) {
+-	type GeoIPData struct {
+-		IP      string `json:"ip"`
+-		Country string `json:"country_code"`
+-	}
+-
+-	url := "https://ip.122911.xyz/api/ipinfo"
+-	req, err := http.NewRequest("GET", url, nil)
++func readGeo(ctx context.Context, client *http.Client, endpoint string) []byte {
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+ 	if err != nil {
+-		slog.Debug(fmt.Sprintf("创建请求失败: %s", err))
+-		return
++		return nil
+ 	}
+-	req.Header.Set("User-Agent", "subs-check (https://github.com/beck-8/subs-check)")
+-	resp, err := httpClient.Do(req)
++	resp, err := client.Do(req)
+ 	if err != nil {
+-		slog.Debug(fmt.Sprintf("me获取节点位置失败: %s", err))
+-		return
++		return nil
+ 	}
+ 	defer resp.Body.Close()
+-
+ 	if resp.StatusCode != http.StatusOK {
+-		slog.Debug(fmt.Sprintf("me返回非200状态码: %v", resp.StatusCode))
+-		return
++		return nil
+ 	}
+-
+-	body, err := io.ReadAll(resp.Body)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("me读取节点位置失败: %s", err))
+-		return
+-	}
+-
+-	var geo GeoIPData
+-	err = json.Unmarshal(body, &geo)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("解析me JSON 失败: %v", err))
+-		return
++	const limit = 4096
++	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
++	if err != nil || len(body) > limit {
++		return nil
+ 	}
+-
+-	return geo.Country, geo.IP
++	return body
+ }
+ 
+-func GetIpinfo(httpClient *http.Client) (loc string, ip string) {
+-	type GeoIPData struct {
+-		IP      string `json:"ip"`
+-		Country string `json:"country_code"`
+-	}
+-
+-	url := string([]byte{104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46, 105, 112,
+-		105, 110, 102, 111, 46, 105, 111, 47, 108, 105, 116, 101, 47, 109, 101, 63, 116,
+-		111, 107, 101, 110, 61, 48, 57, 48, 102, 54, 54, 55, 55, 57, 55, 51, 51, 98, 102})
+-	req, err := http.NewRequest("GET", url, nil)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("创建请求失败: %s", err))
+-		return
+-	}
+-	req.Header.Set("User-Agent", "subs-check (https://github.com/beck-8/subs-check)")
+-	resp, err := httpClient.Do(req)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("Ipinfo获取节点位置失败: %s", err))
+-		return
+-	}
+-	defer resp.Body.Close()
+-
+-	if resp.StatusCode != http.StatusOK {
+-		slog.Debug(fmt.Sprintf("Ipinfo返回非200状态码: %v", resp.StatusCode))
+-		return
++func normalizeGeo(country, ip string) (string, string) {
++	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
++	if err != nil || addr.Zone() != "" {
++		return "", ""
+ 	}
+-
+-	body, err := io.ReadAll(resp.Body)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("Ipinfo读取节点位置失败: %s", err))
+-		return
++	addr = addr.Unmap()
++	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
++		return "", ""
+ 	}
+-
+-	var geo GeoIPData
+-	err = json.Unmarshal(body, &geo)
+-	if err != nil {
+-		slog.Debug(fmt.Sprintf("解析Ipinfo JSON 失败: %v", err))
+-		return
++	country = strings.ToUpper(strings.TrimSpace(country))
++	if len(country) != 2 || country[0] < 'A' || country[0] > 'Z' ||
++		country[1] < 'A' || country[1] > 'Z' || country == "XX" {
++		return "", addr.String()
+ 	}
+-
+-	return geo.Country, geo.IP
++	return country, addr.String()
+ }
+diff --git a/save/method/webdav.go b/save/method/webdav.go
+index c89a7eb..19349a8 100644
+--- a/save/method/webdav.go
++++ b/save/method/webdav.go
+@@ -3,8 +3,8 @@ package method
+ import (
+ 	"bytes"
+ 	"fmt"
+-	"io"
+ 	"net/http"
++	"net/url"
+ 	"time"
+ 
+ 	"log/slog"
+@@ -28,7 +28,12 @@ type WebDAVUploader struct {
+ // NewWebDAVUploader 创建新的 WebDAV 上传器
+ func NewWebDAVUploader() *WebDAVUploader {
+ 	return &WebDAVUploader{
+-		client:   &http.Client{Timeout: 30 * time.Second},
++		client: &http.Client{
++			Timeout: 30 * time.Second,
++			CheckRedirect: func(*http.Request, []*http.Request) error {
++				return http.ErrUseLastResponse
++			},
++		},
+ 		baseURL:  config.GlobalConfig.WebDAVURL,
+ 		username: config.GlobalConfig.WebDAVUsername,
+ 		password: config.GlobalConfig.WebDAVPassword,
+@@ -72,8 +77,10 @@ func (w *WebDAVUploader) validateInput(yamlData []byte, filename string) error {
+ 	if filename == "" {
+ 		return fmt.Errorf("文件名不能为空")
+ 	}
+-	if w.baseURL == "" {
+-		return fmt.Errorf("webdav URL未配置")
++	endpoint, err := url.Parse(w.baseURL)
++	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" ||
++		endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
++		return fmt.Errorf("задайте HTTPS-адрес WebDAV без учётных данных и параметров")
+ 	}
+ 	return nil
+ }
+@@ -105,7 +112,7 @@ func (w *WebDAVUploader) doUpload(yamlData []byte, filename string) error {
+ 
+ 	resp, err := w.client.Do(req)
+ 	if err != nil {
+-		return fmt.Errorf("发送请求失败: %w", err)
++		return fmt.Errorf("не удалось отправить данные в WebDAV")
+ 	}
+ 	defer resp.Body.Close()
+ 
+@@ -134,11 +141,7 @@ func (w *WebDAVUploader) createRequest(yamlData []byte, filename string) (*http.
+ // checkResponse 检查响应结果
+ func (w *WebDAVUploader) checkResponse(resp *http.Response) error {
+ 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+-		body, err := io.ReadAll(resp.Body)
+-		if err != nil {
+-			return fmt.Errorf("读取响应失败(状态码: %d): %w", resp.StatusCode, err)
+-		}
+-		return fmt.Errorf("上传失败(状态码: %d): %s", resp.StatusCode, string(body))
++		return fmt.Errorf("WebDAV вернул HTTP %d", resp.StatusCode)
+ 	}
+ 	return nil
+ }
+diff --git a/save/publication.go b/save/publication.go
+new file mode 100644
+index 0000000..6d9507a
+--- /dev/null
++++ b/save/publication.go
+@@ -0,0 +1,61 @@
++package save
++
++import (
++	"fmt"
++	"net/netip"
++	"time"
++
++	"github.com/beck-8/subs-check/check"
++	"github.com/beck-8/subs-check/config"
++	"github.com/beck-8/subs-check/save/method"
++	"gopkg.in/yaml.v3"
++)
++
++// The preferred selection indexes the global proxy list in the same file.
++// This keeps publication atomic and avoids encoding proxy credentials twice.
++type publicationMeta struct {
++	Version   int       `yaml:"version"`
++	CheckedAt time.Time `yaml:"checked-at"`
++	Preferred []int     `yaml:"preferred"`
++}
++
++func preferredIndices(results []check.Result) []int {
++	indices := make([]int, 0)
++	for i, result := range results {
++		addr, err := netip.ParseAddr(result.IP)
++		if err != nil || !addr.IsGlobalUnicast() || addr.IsPrivate() {
++			continue
++		}
++		switch result.Country {
++		case "EE", "FI", "LV", "LT", "SE", "NL", "CZ", "BE":
++			indices = append(indices, i)
++		}
++	}
++	return indices
++}
++
++func savePublication(allYAML []byte, results []check.Result) error {
++	meta, err := yaml.Marshal(publicationMeta{
++		Version:   1,
++		CheckedAt: time.Now().UTC(),
++		Preferred: preferredIndices(results),
++	})
++	if err != nil {
++		return fmt.Errorf("сформировать метаданные подписки: %w", err)
++	}
++	publication := make([]byte, 0, len(meta)+len(allYAML))
++	publication = append(publication, meta...)
++	publication = append(publication, allYAML...)
++	if err := method.SaveToLocal(publication, "publication.yaml"); err != nil {
++		return fmt.Errorf("сохранить публикацию: %w", err)
++	}
++	if config.GlobalConfig.SaveMethod == "webdav" {
++		if err := method.ValiWebDAVConfig(); err != nil {
++			return err
++		}
++		if err := method.UploadToWebDAV(publication, "publication.yaml"); err != nil {
++			return err
++		}
++	}
++	return nil
++}
+diff --git a/save/publication_test.go b/save/publication_test.go
+new file mode 100644
+index 0000000..b3ea821
+--- /dev/null
++++ b/save/publication_test.go
+@@ -0,0 +1,21 @@
++package save
++
++import (
++	"reflect"
++	"testing"
++
++	"github.com/beck-8/subs-check/check"
++)
++
++func TestPreferredRequiresObservedExitIP(t *testing.T) {
++	results := []check.Result{
++		{Proxy: map[string]any{"name": "Belgium"}, Country: "DE", IP: "1.1.1.1"},
++		{Proxy: map[string]any{"name": "Germany"}, Country: "BE", IP: "8.8.8.8"},
++		{Country: "EE", IP: "192.168.1.1"},
++		{Country: "LT"},
++		{Country: "SE", IP: "2606:4700:4700::1111"},
++	}
++	if got := preferredIndices(results); !reflect.DeepEqual(got, []int{1, 4}) {
++		t.Fatalf("preferred indices = %v, want [1 4]", got)
++	}
++}
+diff --git a/save/results.go b/save/results.go
+index 1504a10..b9da5f2 100644
+--- a/save/results.go
++++ b/save/results.go
+@@ -3,13 +3,13 @@ package save
+ import (
+ 	"encoding/json"
+ 	"fmt"
+-	"log/slog"
+ 	"path/filepath"
+ 	"strings"
+ 	"time"
+ 
+ 	"github.com/beck-8/subs-check/check"
+ 	"github.com/beck-8/subs-check/config"
++	proxyutils "github.com/beck-8/subs-check/proxy"
+ 	"github.com/beck-8/subs-check/utils"
+ )
+ 
+@@ -31,23 +31,27 @@ type ResultsSnapshot struct {
+ // NodeRecord is one node on the results page.
+ // Fields are whitelisted so credentials (password, uuid, private-key...) never get in.
+ type NodeRecord struct {
+-	Name     string           `json:"name"`     // display name, same as all.yaml
+-	BaseName string           `json:"baseName"` // name without speed/media tags
+-	Type     string           `json:"type"`
+-	Server   string           `json:"server"`
+-	Port     string           `json:"port"`
+-	SNI      string           `json:"sni,omitempty"`
+-	TLS      bool             `json:"tls"`
+-	Reality  bool             `json:"reality,omitempty"`
+-	UDP      bool             `json:"udp"`
+-	Network  string           `json:"network"`
+-	Speed    int              `json:"speed"` // KB/s, 0 if not tested
+-	Country  string           `json:"country,omitempty"`
+-	IP       string           `json:"ip,omitempty"`
+-	IPRisk   string           `json:"ipRisk,omitempty"`
+-	Media    []check.MediaTag `json:"media,omitempty"` // per platform in config order, when media check is on
+-	SubTag   string           `json:"subTag,omitempty"`
+-	Details  []NodeDetail     `json:"details,omitempty"`
++	ID            string           `json:"id,omitempty"`
++	SourceID      string           `json:"sourceId,omitempty"`
++	Name          string           `json:"name"`     // display name, same as all.yaml
++	BaseName      string           `json:"baseName"` // name without speed/media tags
++	Type          string           `json:"type"`
++	Server        string           `json:"server"`
++	Port          string           `json:"port"`
++	SNI           string           `json:"sni,omitempty"`
++	TLS           bool             `json:"tls"`
++	Reality       bool             `json:"reality,omitempty"`
++	UDP           bool             `json:"udp"`
++	Network       string           `json:"network"`
++	Speed         int              `json:"speed"` // KB/s, 0 if not tested
++	SpeedMeasured bool             `json:"speedMeasured"`
++	LatencyMS     int64            `json:"latencyMs,omitempty"`
++	Country       string           `json:"country,omitempty"`
++	IP            string           `json:"ip,omitempty"`
++	IPRisk        string           `json:"ipRisk,omitempty"`
++	Media         []check.MediaTag `json:"media,omitempty"` // per platform in config order, when media check is on
++	SubTag        string           `json:"subTag,omitempty"`
++	Details       []NodeDetail     `json:"details,omitempty"`
+ }
+ 
+ // NodeDetail is one extra proxy parameter shown in the detail panel.
+@@ -87,17 +91,21 @@ func newNodeRecord(r check.Result, parts check.NameParts) NodeRecord {
+ 	p := r.Proxy
+ 	typ := proxyString(p, "type")
+ 	rec := NodeRecord{
+-		Name:     parts.String(),
+-		BaseName: parts.Base,
+-		Type:     typ,
+-		Server:   proxyString(p, "server"),
+-		Port:     proxyString(p, "port"),
+-		Network:  proxyString(p, "network"),
+-		Speed:    r.Speed,
+-		Country:  r.Country,
+-		IP:       r.IP,
+-		IPRisk:   r.IPRisk,
+-		SubTag:   parts.SubTag,
++		ID:            proxyutils.ConfigID(p),
++		SourceID:      r.SourceID,
++		Name:          parts.String(),
++		BaseName:      parts.Base,
++		Type:          typ,
++		Server:        proxyString(p, "server"),
++		Port:          proxyString(p, "port"),
++		Network:       proxyString(p, "network"),
++		Speed:         r.Speed,
++		SpeedMeasured: r.SpeedMeasured,
++		LatencyMS:     r.Latency.Milliseconds(),
++		Country:       r.Country,
++		IP:            r.IP,
++		IPRisk:        r.IPRisk,
++		SubTag:        parts.SubTag,
+ 	}
+ 	if v, ok := lookup(p, "reality-opts"); ok {
+ 		if m, ok := v.(map[string]any); ok && len(m) > 0 {
+@@ -157,7 +165,7 @@ func newNodeRecord(r check.Result, parts check.NameParts) NodeRecord {
+ 
+ // saveResultsSnapshot writes the round snapshot, even when empty, so the page
+ // never shows an older round.
+-func saveResultsSnapshot(nodes []NodeRecord) {
++func saveResultsSnapshot(nodes []NodeRecord) error {
+ 	if nodes == nil {
+ 		nodes = []NodeRecord{}
+ 	}
+@@ -168,12 +176,12 @@ func saveResultsSnapshot(nodes []NodeRecord) {
+ 		Nodes:      nodes,
+ 	})
+ 	if err != nil {
+-		slog.Error(fmt.Sprintf("序列化检测结果快照失败: %v", err))
+-		return
++		return fmt.Errorf("сформировать результаты проверки: %w", err)
+ 	}
+ 	if err := utils.WriteFileAtomic(ResultsPath(), data); err != nil {
+-		slog.Error(fmt.Sprintf("保存检测结果快照失败: %v", err))
++		return fmt.Errorf("сохранить результаты проверки: %w", err)
+ 	}
++	return nil
+ }
+ 
+ func lookup(m map[string]any, path ...string) (any, bool) {
+diff --git a/save/run.go b/save/run.go
+new file mode 100644
+index 0000000..8012af7
+--- /dev/null
++++ b/save/run.go
+@@ -0,0 +1,78 @@
++package save
++
++import (
++	"encoding/json"
++	"errors"
++	"log/slog"
++	"os"
++	"path/filepath"
++	"time"
++
++	"github.com/beck-8/subs-check/utils"
++)
++
++type RunStatus struct {
++	State           string     `json:"state"`
++	StartedAt       time.Time  `json:"startedAt"`
++	FinishedAt      *time.Time `json:"finishedAt,omitempty"`
++	LastCompletedAt *time.Time `json:"lastCompletedAt,omitempty"`
++	LastNonemptyAt  *time.Time `json:"lastNonemptyAt,omitempty"`
++	NodeCount       int        `json:"nodeCount"`
++}
++
++func runStatusPath() string {
++	return filepath.Join(filepath.Dir(ResultsPath()), "run-status.json")
++}
++
++func ReadRunStatus() (RunStatus, error) {
++	var run RunStatus
++	data, err := os.ReadFile(runStatusPath())
++	if err != nil {
++		return run, err
++	}
++	err = json.Unmarshal(data, &run)
++	return run, err
++}
++
++func BeginRun() RunStatus {
++	previous, err := ReadRunStatus()
++	if err != nil && !errors.Is(err, os.ErrNotExist) {
++		slog.Warn("Не удалось прочитать статус предыдущей проверки", "error", err)
++	}
++	run := RunStatus{
++		State:           "running",
++		StartedAt:       time.Now().UTC(),
++		LastCompletedAt: previous.LastCompletedAt,
++		LastNonemptyAt:  previous.LastNonemptyAt,
++	}
++	run.write()
++	return run
++}
++
++func (run RunStatus) Finish(nodeCount int, err error) {
++	finished := time.Now().UTC()
++	run.FinishedAt = &finished
++	run.NodeCount = nodeCount
++	switch {
++	case err != nil:
++		run.State = "failed"
++	case nodeCount == 0:
++		run.State = "empty"
++		run.LastCompletedAt = &finished
++	default:
++		run.State = "success"
++		run.LastCompletedAt = &finished
++		run.LastNonemptyAt = &finished
++	}
++	run.write()
++}
++
++func (run RunStatus) write() {
++	data, err := json.Marshal(run)
++	if err == nil {
++		err = utils.WriteFileAtomic(runStatusPath(), data)
++	}
++	if err != nil {
++		slog.Error("Не удалось записать статус проверки", "error", err)
++	}
++}
+diff --git a/save/save.go b/save/save.go
+index c7ce196..f788300 100644
+--- a/save/save.go
++++ b/save/save.go
+@@ -29,13 +29,15 @@ type SaveFunc func(data []byte, filename string) error
+ //
+ // 隐式契约: SaveConfig 调用后 results 视为已消费,调用方不应再读
+ // results[i].Proxy["name"](那已经是展示名,不是原始名)。
+-func SaveConfig(results []check.Result) {
++func SaveConfig(results []check.Result) error {
+ 	// 0 节点是常见的合理结果(如全部超时或全部被 filter 过滤),
+ 	// 此时所有下游序列化都会失败,统一在入口短路并以 Warn 记录,避免多余的 Error 日志
+ 	if len(results) == 0 {
+ 		slog.Warn("本轮没有可保存的节点，跳过保存")
+-		saveResultsSnapshot(nil)
+-		return
++		if err := saveResultsSnapshot(nil); err != nil {
++			return err
++		}
++		return savePublication([]byte("proxies: []\n"), nil)
+ 	}
+ 
+ 	// ① 先写 history,此时 proxy["name"] 仍是原始值,history yaml 天然干净
+@@ -59,18 +61,21 @@ func SaveConfig(results []check.Result) {
+ 		results[i].Proxy["name"] = parts.String()
+ 		nodes = append(nodes, newNodeRecord(results[i], parts))
+ 	}
+-	saveResultsSnapshot(nodes)
+-
+ 	// ③ 用 mutate 过的 results 序列化,给 all.yaml / 远程 / SubStore 复用
+ 	allYamlData, err := marshalProxies(results)
+ 	if err != nil {
+-		slog.Error(fmt.Sprintf("序列化代理数据失败: %v", err))
+-		return
++		return fmt.Errorf("сформировать all.yaml: %w", err)
+ 	}
+ 
+ 	// 保存 all.yaml 到本地
+ 	if err := method.SaveToLocal(allYamlData, "all.yaml"); err != nil {
+-		slog.Error(fmt.Sprintf("保存all.yaml到本地失败: %v", err))
++		return fmt.Errorf("сохранить all.yaml: %w", err)
++	}
++	if err := saveResultsSnapshot(nodes); err != nil {
++		return err
++	}
++	if err := savePublication(allYamlData, results); err != nil {
++		return err
+ 	}
+ 
+ 	// 更新 SubStore 并获取衍生文件(mihomo.yaml / base64.txt)
+@@ -96,16 +101,20 @@ func SaveConfig(results []check.Result) {
+ 
+ 	// 保存所有文件到远程(如果配置了远程保存方式)
+ 	if config.GlobalConfig.SaveMethod == "local" {
+-		return
++		return nil
++	}
++	if config.GlobalConfig.SaveMethod == "webdav" {
++		return nil // publication.yaml already contains both subscriptions for this round.
+ 	}
+ 	remoteSaver, err := newRemoteSaver()
+ 	if err != nil {
+ 		slog.Error(fmt.Sprintf("初始化远程保存方法(%s)失败: %v", config.GlobalConfig.SaveMethod, err))
+-		return
++		return nil
+ 	}
+ 	saveIfNotEmpty(remoteSaver, allYamlData, "all.yaml")
+ 	saveIfNotEmpty(remoteSaver, mihomoData, "mihomo.yaml")
+ 	saveIfNotEmpty(remoteSaver, base64Data, "base64.txt")
++	return nil
+ }
+ 
+ // marshalProxies 从检查结果中提取代理并序列化为 YAML
