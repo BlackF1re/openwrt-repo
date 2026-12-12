@@ -1,0 +1,62 @@
+#!/bin/sh
+set -eu
+umask 077
+
+root=/mnt/storage/subs-check
+state=$root/state
+cgroup=/sys/fs/cgroup/subs-check
+binary=$root/package/subs-check
+payload=/usr/share/subs-check
+
+fail() {
+	printf 'subs-check: %s\n' "$*" >&2
+	exit 1
+}
+
+awk '$2 == "/mnt/storage" && $3 == "ext4" {found=1} END {exit !found}' /proc/mounts ||
+	fail '/mnt/storage must be mounted as ext4'
+test "$(id -u subscheck)" = 999 && test "$(id -g subscheck)" = 999 ||
+	fail 'service UID and GID must be 999'
+
+if [ ! -e "$root" ]; then mkdir -m 0755 "$root"; fi
+test ! -L "$root" && test "$(stat -c '%u:%a' "$root")" = 0:755 ||
+	fail 'working directory must be owned by root with mode 0755'
+mkdir -p "$root/package"
+test ! -L "$root/package" && test "$(stat -c '%u' "$root/package")" = 0 ||
+	fail 'package directory must be owned by root'
+chmod 0755 "$root/package"
+digest=$(cat "$payload/binary.sha256")
+if ! printf '%s  %s\n' "$digest" "$binary" | sha256sum -c -s; then
+	pending=$(mktemp "$root/package/.binary.XXXXXX")
+	trap 'rm -f "$pending"' EXIT
+	gzip -dc "$payload/subs-check.gz" > "$pending"
+	printf '%s  %s\n' "$digest" "$pending" | sha256sum -c -s ||
+		fail 'package executable failed verification'
+	chmod 0755 "$pending"
+	mv -f "$pending" "$binary"
+fi
+if [ ! -e "$state" ]; then
+	mkdir "$state" "$state/tmp" "$state/output"
+	key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+	sed "s/__API_KEY__/$key/" "$payload/config.default" > "$state/config.yaml"
+	chown subscheck:subscheck "$state/config.yaml" "$state/tmp" "$state/output" "$state"
+fi
+test ! -L "$state" && test "$(stat -c '%u:%a' "$state")" = 999:700 ||
+	fail 'state must be private and owned by subscheck'
+
+grep -qw memory /sys/fs/cgroup/cgroup.controllers || fail 'memory controller is unavailable'
+grep -qw memory /sys/fs/cgroup/cgroup.subtree_control ||
+	printf '+memory\n' > /sys/fs/cgroup/cgroup.subtree_control
+mkdir -p "$cgroup"
+test -e "$cgroup/memory.swap.max" || fail 'swap controller is unavailable'
+printf '100663296\n' > "$cgroup/memory.max"
+printf '0\n' > "$cgroup/memory.swap.max"
+test "$(cat "$cgroup/memory.max")" = 100663296 &&
+test "$(cat "$cgroup/memory.swap.max")" = 0 || fail 'memory limits could not be verified'
+/usr/libexec/subs-check-guard
+
+cd "$root"
+printf '0\n' > "$cgroup/cgroup.procs"
+exec env GOMEMLIMIT=64MiB GOGC=50 GOMAXPROCS=2 TMPDIR="$state/tmp" LOG_LEVEL=info \
+	nice -n 10 start-stop-daemon -S -c subscheck:subscheck -x /usr/libexec/subs-check-nnp -- \
+	"$binary" -f "$state/config.yaml"

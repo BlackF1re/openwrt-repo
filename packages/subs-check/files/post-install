@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+umask 077
+. /lib/functions.sh
+if ! group_exists subscheck; then
+	! grep -Eq '^[^:]+:[^:]*:999:' /etc/group || exit 1
+	group_add subscheck 999
+fi
+if ! id subscheck >/dev/null 2>&1; then
+	! grep -Eq '^[^:]+:[^:]*:999:' /etc/passwd || exit 1
+	user_add subscheck 999 999
+fi
+test "$(id -u subscheck)" = 999
+test "$(id -g subscheck)" = 999
+if [ ! -e /mnt/storage/subs-check/state/subs-check.pid ]; then
+	/etc/init.d/subs-check enable
+	/etc/init.d/subs-check start
+fi

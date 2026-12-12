@@ -41,13 +41,24 @@ for arch in aarch64_cortex-a53 mipsel_24kc; do
     exit 1
   }
 
-  mapfile -t packages < <(find "$package_dir" -maxdepth 1 -type f -name '*.apk' -printf '%f\n' | sort)
-  [[ "${#packages[@]}" -eq 2 &&
-     "${packages[0]}" == "$expected" &&
-     "${packages[1]}" == blackf1re-openwrt-keyring-*.apk ]] || {
-    printf 'Unexpected packages for %s: %s\n' "$arch" "${packages[*]:-none}" >&2
+  shopt -s nullglob
+  keyring=("$package_dir"/blackf1re-openwrt-keyring-*.apk)
+  [[ ${#keyring[@]} -eq 1 && -s "${keyring[0]}" ]] || {
+    echo "Expected one non-empty signing keyring for $arch." >&2
     exit 1
   }
+  for package in "$dist_dir/$arch"/*.apk; do
+    [[ -s "$package_dir/${package##*/}" ]] || {
+      echo "Missing published package for $arch: ${package##*/}" >&2
+      exit 1
+    }
+  done
+  for package in "$package_dir"/*.apk; do
+    [[ "$package" == "${keyring[0]}" || -s "$dist_dir/$arch/${package##*/}" ]] || {
+      echo "Unexpected published package for $arch: ${package##*/}" >&2
+      exit 1
+    }
+  done
   echo "OK: $arch -> $expected"
 done
 

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if /etc/init.d/subs-check enabled; then
+	/etc/init.d/subs-check restart
+fi

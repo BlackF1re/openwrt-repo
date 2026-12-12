@@ -1,0 +1,14 @@
+listen-port: "127.0.0.1:8199"
+enable-web-ui: true
+api-key: "__API_KEY__"
+check-interval: 360
+concurrent: 4
+timeout: 8000
+alive-test-url: "https://cp.cloudflare.com/generate_204"
+output-dir: "/mnt/storage/subs-check/state/output"
+speed-test-url: ""
+save-method: local
+sub-urls-concurrent: 2
+sub-urls-retry: 1
+sub-urls: []
+sub-urls-remote: []
