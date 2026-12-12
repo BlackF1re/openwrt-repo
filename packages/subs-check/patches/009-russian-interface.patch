@@ -1635,3 +1635,16 @@ index c345f34..481dc4e 100644
  		os.Exit(1)
  	}
  
+diff --git a/app/router_test.go b/app/router_test.go
+index 20ea096..408c7fd 100644
+--- a/app/router_test.go
++++ b/app/router_test.go
+@@ -54,7 +54,7 @@ func TestRouter_ResultsPage(t *testing.T) {
+ 	if w.Code != http.StatusOK {
+ 		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+ 	}
+-	if !strings.Contains(w.Body.String(), "导出订阅") {
++	if !strings.Contains(w.Body.String(), "Результаты проверки") {
+ 		t.Fatal("results page did not render")
+ 	}
+ }
