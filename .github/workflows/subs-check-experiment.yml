@@ -54,3 +54,19 @@ jobs:
           path: ${{ runner.temp }}/subs-check/
           if-no-files-found: error
           retention-days: 7
+      - name: Validate Beszel and subs-check together with a temporary feed key
+        env:
+          FORCE: 'true'
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/fetch-upstream.sh
+          cp "$RUNNER_TEMP/subs-check-feed/"*.apk dist/mipsel_24kc/
+          owfeed keygen -o "$RUNNER_TEMP/combined-feed-test.pem"
+          export OWFEED_SIGN_KEY="$(cat "$RUNNER_TEMP/combined-feed-test.pem")"
+          owfeed lock --update
+          owfeed build
+          owfeed sign
+          owfeed index
+          OWFEED_CHECK_PINNED_KEY=false bash scripts/check-feed.sh dist out
+          owfeed doctor --require-origin

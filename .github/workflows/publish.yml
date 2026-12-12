@@ -28,6 +28,7 @@ jobs:
     outputs:
       changed: ${{ steps.fetch.outputs.changed }}
       version: ${{ steps.fetch.outputs.version }}
+      subs_check: ${{ steps.subs_check.outputs.package }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,12 +38,45 @@ jobs:
         with:
           version: v0.5.8
 
+      - name: Check whether the approved subs-check package is published
+        if: vars.PUBLISH_SUBS_CHECK == 'true'
+        id: subs_check
+        run: |
+          set -euo pipefail
+          version="$(cat packages/subs-check/VERSION)"
+          package="subs-check-$version-r0.apk"
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+          if ! curl -fsSI --retry 2 "https://blackf1re.github.io/openwrt-repo/releases/25.12/mipsel_24kc/$package" >/dev/null; then
+            echo 'rebuild=true' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check upstream release and fetch APKs
         id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
-          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}
+          FORCE: ${{ steps.subs_check.outputs.rebuild == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force) || false }}
         run: bash scripts/fetch-upstream.sh
+
+      - uses: actions/setup-go@v6
+        if: steps.fetch.outputs.changed == 'true' && steps.subs_check.outputs.package != ''
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Build approved subs-check APK
+        if: steps.fetch.outputs.changed == 'true' && steps.subs_check.outputs.package != ''
+        env:
+          PACKAGE: ${{ steps.subs_check.outputs.package }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/subs-check-feed"
+          owfeed keygen -o "$RUNNER_TEMP/subs-check-test.pem"
+          openssl pkey -in "$RUNNER_TEMP/subs-check-test.pem" -pubout \
+            -out "$RUNNER_TEMP/subs-check-feed/subs-check-experimental.pem"
+          bash packages/subs-check/build.sh "$RUNNER_TEMP/subs-check"
+          bash packages/subs-check/build-apk.sh "$RUNNER_TEMP/subs-check/subs-check" \
+            "$RUNNER_TEMP/subs-check-feed" "$RUNNER_TEMP/subs-check-test.pem"
+          cp "$RUNNER_TEMP/subs-check-feed/$PACKAGE" dist/mipsel_24kc/
 
       - name: Validate feed configuration
         if: steps.fetch.outputs.changed == 'true'
@@ -189,6 +223,7 @@ jobs:
         env:
           FEED_URL: https://blackf1re.github.io/openwrt-repo
           EXPECTED_VERSION: ${{ needs.fetch.outputs.version }}
+          SUBS_CHECK_PACKAGE: ${{ needs.fetch.outputs.subs_check }}
         run: |
           set -euo pipefail
           for attempt in $(seq 1 12); do
@@ -202,3 +237,6 @@ jobs:
           done
           owfeed verify --release 25.12 --arch aarch64_cortex-a53
           owfeed verify --release 25.12 --arch mipsel_24kc
+          if [[ -n "$SUBS_CHECK_PACKAGE" ]]; then
+            curl -fsSI --retry 4 "$FEED_URL/releases/25.12/mipsel_24kc/$SUBS_CHECK_PACKAGE" >/dev/null
+          fi
