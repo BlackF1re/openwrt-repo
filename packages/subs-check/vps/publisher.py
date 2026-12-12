@@ -187,10 +187,12 @@ class Publisher(BaseHTTPRequestHandler):
             return self.reply(404)
         label = match[2] + (match[3] or "")
         try:
-            body = (ROOT / "current" / label).read_bytes()
+            generation = (ROOT / "current").resolve(strict=True)
+            stamp = (generation / "checked-at").read_text()
+            body = (generation / label).read_bytes()
         except FileNotFoundError:
             return self.reply(404)
-        return self.reply(200, body)
+        return self.reply(200, body, headers=(("X-Subs-Check-Checked-At", stamp),))
 
     do_HEAD = do_GET
 
