@@ -1,0 +1,48 @@
+diff --git a/check/check.go b/check/check.go
+--- a/check/check.go
++++ b/check/check.go
+@@ -536,12 +536,17 @@
+ 	}
+ 	defer httpClient.Close()
+ 
+-	alive, err := platform.CheckAlive(httpClient.Client)
+-	if err != nil || !alive {
+-		return nil
+-	}
+-
+-	return &aliveResult{Proxy: proxy}
++	alive, err := platform.CheckAlive(httpClient.Client)
++	if err != nil {
++		slog.Debug("alive check failed", "type", proxy["type"], "name", proxy["name"], "err", err)
++		return nil
++	}
++	if !alive {
++		slog.Debug("alive check failed: non-2xx HTTP status", "type", proxy["type"], "name", proxy["name"])
++		return nil
++	}
++
++	return &aliveResult{Proxy: proxy}
+ }
+ 
+ // checkSpeed 对已有的 Result 执行测速。
+diff --git a/check/platform/alive.go b/check/platform/alive.go
+--- a/check/platform/alive.go
++++ b/check/platform/alive.go
+@@ -1,7 +1,8 @@
+ package platform
+ 
+ import (
+-	"net/http"
++	"fmt"
++	"net/http"
+ 
+ 	"github.com/beck-8/subs-check/config"
+ )
+@@ -16,6 +17,6 @@
+ 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+ 		return true, nil
+ 	}
+-	return false, nil
++	return false, fmt.Errorf("unexpected HTTP status: %d", resp.StatusCode)
+ }
+ 
