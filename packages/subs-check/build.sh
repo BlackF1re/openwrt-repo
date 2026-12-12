@@ -3,6 +3,7 @@ set -Eeuo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 output="$(realpath -m "${1:-$here/build}")"
 commit=910c90d29a1fa7b4e82eb4c23934f5a12548798f
+version="$(cat "$here/VERSION")"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 git init -q "$work/src"
@@ -22,7 +23,7 @@ go mod verify
 CGO_ENABLED=0 go test -tags=headless -mod=readonly ./app ./proxy ./check ./save/...
 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
   go build -tags=headless -mod=readonly -trimpath -buildvcs=false \
-  -ldflags="-s -w -X main.Version=1.6.6-r5 -X main.CurrentCommit=910c90d" \
+  -ldflags="-s -w -X main.Version=${version%.*}-r${version##*.} -X main.CurrentCommit=910c90d" \
   -o "$output/subs-check" .
 cp LICENSE "$output/LICENSE"
 git diff --binary > "$output/applied.patch"

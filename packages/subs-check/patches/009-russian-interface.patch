@@ -1,0 +1,1637 @@
+diff --git a/app/server.go b/app/server.go
+index 17cb29a..a235ec1 100644
+--- a/app/server.go
++++ b/app/server.go
+@@ -116,7 +116,7 @@ func (app *App) newRouter() (*gin.Engine, error) {
+ 			api.GET("/status", app.getStatus)
+ 			api.POST("/trigger-check", app.triggerCheckHandler)
+ 			api.POST("/force-close", app.forceCloseHandler)
+-			// 版本相关API
++			// Версия相关API
+ 			api.GET("/version", app.getVersion)
+ 
+ 			// 日志相关API
+@@ -179,7 +179,7 @@ func (app *App) getResults(c *gin.Context) {
+ 		return
+ 	}
+ 	if err != nil {
+-		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("读取检测结果失败: %v", err)})
++		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Ошибка чтения результатов: %v", err)})
+ 		return
+ 	}
+ 	c.Header("Cache-Control", "no-store")
+@@ -208,7 +208,7 @@ func (app *App) generateExport(c *gin.Context) {
+ 		return
+ 	}
+ 	if !export.Enabled() {
+-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "未启用 sub-store（sub-store-port 为空），无法导出订阅"})
++		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Для этого экспорта требуется встроенный Sub-Store"})
+ 		return
+ 	}
+ 
+@@ -233,7 +233,7 @@ func (app *App) disableExport(c *gin.Context) {
+ 		return
+ 	}
+ 	if t.Preset {
+-		c.JSON(http.StatusBadRequest, gin.H{"error": "该格式每轮检测完成后自动生成，不能停用"})
++		c.JSON(http.StatusBadRequest, gin.H{"error": "Этот формат автоматически обновляется после каждого цикла"})
+ 		return
+ 	}
+ 
+@@ -251,7 +251,7 @@ func (app *App) authMiddleware(key string) gin.HandlerFunc {
+ 	return func(c *gin.Context) {
+ 		apiKey := c.GetHeader("X-API-Key")
+ 		if subtle.ConstantTimeCompare([]byte(apiKey), []byte(key)) != 1 {
+-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "无效的API密钥"})
++			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Неверный ключ API"})
+ 			return
+ 		}
+ 		c.Next()
+@@ -262,7 +262,7 @@ func (app *App) authMiddleware(key string) gin.HandlerFunc {
+ func (app *App) getConfig(c *gin.Context) {
+ 	configData, err := os.ReadFile(app.configPath)
+ 	if err != nil {
+-		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("读取配置文件失败: %v", err)})
++		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Ошибка чтения конфигурации: %v", err)})
+ 		return
+ 	}
+ 
+@@ -278,24 +278,24 @@ func (app *App) updateConfig(c *gin.Context) {
+ 	}
+ 
+ 	if err := c.ShouldBindJSON(&req); err != nil {
+-		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的请求格式"})
++		c.JSON(http.StatusBadRequest, gin.H{"error": "Некорректный формат запроса"})
+ 		return
+ 	}
+ 	// 验证YAML格式
+ 	var yamlData map[string]any
+ 	if err := yaml.Unmarshal([]byte(req.Content), &yamlData); err != nil {
+-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("YAML格式错误: %v", err)})
++		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Некорректный YAML: %v", err)})
+ 		return
+ 	}
+ 
+ 	// 写入新配置
+ 	if err := utils.WriteFileAtomic(app.configPath, []byte(req.Content)); err != nil {
+-		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("保存配置文件失败: %v", err)})
++		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Ошибка сохранения конфигурации: %v", err)})
+ 		return
+ 	}
+ 
+ 	// 配置文件监听器会自动重新加载配置
+-	c.JSON(http.StatusOK, gin.H{"message": "配置已更新"})
++	c.JSON(http.StatusOK, gin.H{"message": "Конфигурация обновлена"})
+ }
+ 
+ // getStatus 获取应用状态
+@@ -337,13 +337,13 @@ func (app *App) getStatus(c *gin.Context) {
+ // triggerCheckHandler 手动触发检测
+ func (app *App) triggerCheckHandler(c *gin.Context) {
+ 	app.TriggerCheck()
+-	c.JSON(http.StatusOK, gin.H{"message": "已触发检测"})
++	c.JSON(http.StatusOK, gin.H{"message": "Проверка запущена"})
+ }
+ 
+ // forceCloseHandler 强制关闭
+ func (app *App) forceCloseHandler(c *gin.Context) {
+ 	check.RequestCancel()
+-	c.JSON(http.StatusOK, gin.H{"message": "已强制关闭"})
++	c.JSON(http.StatusOK, gin.H{"message": "Запрошена остановка проверки"})
+ }
+ 
+ // getLogs 获取最近日志
+@@ -357,7 +357,7 @@ func (app *App) getLogs(c *gin.Context) {
+ 	}
+ 	lines, err := ReadLastNLines(logPath, 100)
+ 	if err != nil {
+-		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("读取日志失败: %v", err)})
++		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Ошибка чтения журнала: %v", err)})
+ 		return
+ 	}
+ 	c.JSON(http.StatusOK, gin.H{"logs": lines})
+diff --git a/app/templates/admin.html b/app/templates/admin.html
+index 5aa7179..6559061 100644
+--- a/app/templates/admin.html
++++ b/app/templates/admin.html
+@@ -1,9 +1,9 @@
+ <!DOCTYPE html>
+-<html lang="zh-CN">
++<html lang="ru-RU">
+ <head>
+     <meta charset="UTF-8">
+     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+-    <title>Subs Check 配置管理</title>
++    <title>Настройки · Subs Check</title>
+     <link href="/static/bootstrap/bootstrap.min.css" rel="stylesheet">
+     <link href="/static/bootstrap-icons/bootstrap-icons.css" rel="stylesheet">
+     <link href="/static/monaco/vs/editor/editor.main.css" rel="stylesheet">
+@@ -268,29 +268,29 @@
+     <main class="dashboard">
+         <section class="panel controlbar">
+             <div class="cb-field cb-config">
+-                <span class="cb-label"><i class="bi bi-file-earmark-code"></i>配置文件</span>
++                <span class="cb-label"><i class="bi bi-file-earmark-code"></i>Файл конфигурации</span>
+                 <span class="cb-value mono ellipsis" title="{{.configPath}}">{{.configPath}}</span>
+             </div>
+             <div class="cb-field cb-key">
+-                <label class="cb-label" for="apiKey"><i class="bi bi-key"></i>API 密钥</label>
++                <label class="cb-label" for="apiKey"><i class="bi bi-key"></i>Ключ API</label>
+                 <div class="key-input">
+-                    <input type="password" class="form-control form-control-sm" id="apiKey" placeholder="请输入API密钥" autocomplete="off">
+-                    <button class="icon-btn" type="button" id="toggleApiKey" title="显示/隐藏密钥">
++                    <input type="password" class="form-control form-control-sm" id="apiKey" placeholder="Введите ключ API" autocomplete="off">
++                    <button class="icon-btn" type="button" id="toggleApiKey" title="Показать или скрыть ключ">
+                         <i class="bi bi-eye-slash"></i>
+                     </button>
+                 </div>
+-                <button id="saveApiKey" class="btn btn-soft btn-sm" type="button">保存密钥</button>
++                <button id="saveApiKey" class="btn btn-soft btn-sm" type="button">Сохранить ключ</button>
+             </div>
+             <div class="cb-actions">
+                 <span id="statusContainer" class="status-pill">
+                     <span id="statusIcon" class="bi bi-hourglass-split"></span>
+-                    <span id="nextCheckTime">加载中...</span>
++                    <span id="nextCheckTime">Загрузка…</span>
+                 </span>
+                 <button id="forceClose" class="btn btn-danger-soft btn-sm" type="button">
+-                    <i class="bi bi-stop-circle"></i>强制停止
++                    <i class="bi bi-stop-circle"></i>Остановить
+                 </button>
+                 <button id="triggerCheck" class="btn btn-primary btn-sm" type="button">
+-                    <i class="bi bi-play-fill"></i>立即检测
++                    <i class="bi bi-play-fill"></i>Запустить проверку
+                 </button>
+             </div>
+         </section>
+@@ -298,9 +298,9 @@
+         <div class="workspace">
+             <section class="panel">
+                 <div class="panel-header">
+-                    <h2 class="panel-title"><i class="bi bi-terminal"></i>最近日志</h2>
++                    <h2 class="panel-title"><i class="bi bi-terminal"></i>Последние сообщения журнала</h2>
+                     <button id="refreshLogs" class="btn btn-ghost btn-sm" type="button">
+-                        <i class="bi bi-arrow-repeat"></i>刷新
++                        <i class="bi bi-arrow-repeat"></i>Обновить
+                     </button>
+                 </div>
+                 <div id="logs" class="logs-container scroll-dark"></div>
+@@ -309,39 +309,39 @@
+                         <div id="phaseStep1" class="phase-step" data-phase="1">
+                             <span class="phase-icon"><i class="bi bi-heart-pulse"></i></span>
+                             <span class="phase-text">
+-                                <span class="phase-name">测活</span>
++                                <span class="phase-name">Доступность</span>
+                                 <span class="phase-count" id="phaseCount1"></span>
+-                                <span class="phase-link-hint">查看结果</span>
++                                <span class="phase-link-hint">Открыть результаты</span>
+                             </span>
+                             <i class="bi bi-chevron-right phase-link-chev"></i>
+                         </div>
+                         <div id="phaseStep2" class="phase-step" data-phase="2">
+                             <span class="phase-icon"><i class="bi bi-film"></i></span>
+                             <span class="phase-text">
+-                                <span class="phase-name">流媒体+重命名</span>
++                                <span class="phase-name">Доступ и имена узлов</span>
+                                 <span class="phase-count" id="phaseCount2"></span>
+-                                <span class="phase-link-hint">查看结果</span>
++                                <span class="phase-link-hint">Открыть результаты</span>
+                             </span>
+                             <i class="bi bi-chevron-right phase-link-chev"></i>
+                         </div>
+                         <div id="phaseStep3" class="phase-step" data-phase="3">
+                             <span class="phase-icon"><i class="bi bi-speedometer"></i></span>
+                             <span class="phase-text">
+-                                <span class="phase-name">测速</span>
++                                <span class="phase-name">Проверка скорости</span>
+                                 <span class="phase-count" id="phaseCount3"></span>
+-                                <span class="phase-link-hint">查看结果</span>
++                                <span class="phase-link-hint">Открыть результаты</span>
+                             </span>
+                             <i class="bi bi-chevron-right phase-link-chev"></i>
+                         </div>
+                     </div>
+                     <div class="progress-stats">
+                         <div class="progress-info">
+-                            <div>处理进度: <span id="progressText">N/A</span></div>
+-                            <div><span id="progressPercent">N/A</span></div>
++                            <div>Прогресс: <span id="progressText">—</span></div>
++                            <div><span id="progressPercent">—</span></div>
+                         </div>
+                         <div class="progress-info">
+-                            <div id="successLabel">成功节点: <span id="successText">N/A</span></div>
+-                            <div><span id="processPercent">N/A</span></div>
++                            <div id="successLabel">Рабочих узлов: <span id="successText">—</span></div>
++                            <div><span id="processPercent">—</span></div>
+                         </div>
+                     </div>
+                     <div class="progress">
+@@ -353,16 +353,16 @@
+ 
+             <section class="panel">
+                 <div class="panel-header">
+-                    <h2 class="panel-title"><i class="bi bi-sliders"></i>配置编辑器</h2>
++                    <h2 class="panel-title"><i class="bi bi-sliders"></i>Редактор конфигурации</h2>
+                     <div class="panel-actions">
+-                        <button id="toggleConfig" class="icon-btn bordered" type="button" title="显示/隐藏配置">
++                        <button id="toggleConfig" class="icon-btn bordered" type="button" title="Показать или скрыть конфигурацию">
+                             <i class="bi bi-eye-slash"></i>
+                         </button>
+                         <button id="reloadConfig" class="btn btn-ghost btn-sm" type="button">
+-                            <i class="bi bi-arrow-repeat"></i>重载
++                            <i class="bi bi-arrow-repeat"></i>Перезагрузить
+                         </button>
+                         <button id="saveConfig" class="btn btn-primary btn-sm" type="button">
+-                            <i class="bi bi-save"></i>保存
++                            <i class="bi bi-save"></i>Сохранить
+                         </button>
+                     </div>
+                 </div>
+@@ -370,7 +370,7 @@
+                     <div id="editor"></div>
+                     <div id="editorOverlay" class="editor-overlay">
+                         <div class="editor-overlay-message">
+-                            <i class="bi bi-eye-slash"></i>配置已隐藏，点击查看
++                            <i class="bi bi-eye-slash"></i>Нажмите, чтобы показать конфигурацию
+                         </div>
+                     </div>
+                 </div>
+@@ -382,20 +382,18 @@
+     <script src="/static/bootstrap/bootstrap.bundle.min.js"></script>
+ 
+     <!-- Monaco Editor -->
+-    <script>var require = { paths: { 'vs': '/static/monaco/vs' } };</script>
++    <script>var require = { paths: { 'vs': '/static/monaco/vs' }, 'vs/nls': { availableLanguages: { '*': 'ru' } } };</script>
+     <script src="/static/monaco/vs/loader.js"></script>
+-    <script src="/static/monaco/vs/editor/editor.main.nls.js"></script>
++    <script src="/static/monaco/vs/editor/editor.main.nls.ru.js"></script>
+     <script src="/static/monaco/vs/editor/editor.main.js"></script>
+ 
+     <script>
+         let editor;
+         const PHASE_LABELS = {
+-            1: { name: '测活', countLabel: '存活' },
+-            2: { name: '流媒体+重命名', countLabel: '完成' },
+-            3: { name: '测速', countLabel: '通过' }
++            1: { name: 'Доступность', countLabel: 'Работают' },
++            2: { name: 'Доступ и имена узлов', countLabel: 'Готово' },
++            3: { name: 'Проверка скорости', countLabel: 'Прошли' }
+         };
+-
+-        // 缓存高频访问的 DOM 元素
+         const dom = {
+             apiKey: document.getElementById('apiKey'),
+             toggleApiKey: document.getElementById('toggleApiKey'),
+@@ -414,12 +412,8 @@
+             statusText: document.getElementById('nextCheckTime'),
+             versionInfo: document.getElementById('versionInfo'),
+         };
+-
+-        // 初始化API密钥
+         const storedApiKey = localStorage.getItem('apiKey') || '';
+         dom.apiKey.value = storedApiKey;
+-
+-        // 切换API密钥可见性
+         dom.toggleApiKey.addEventListener('click', function() {
+             const icon = this.querySelector('i');
+ 
+@@ -431,8 +425,6 @@
+                 icon.className = 'bi bi-eye-slash';
+             }
+         });
+-
+-        // 保存API密钥到本地存储
+         dom.saveApiKey.addEventListener('click', function() {
+             const apiKey = dom.apiKey.value.trim();
+             localStorage.setItem('apiKey', apiKey);
+@@ -440,48 +432,42 @@
+             const button = this;
+             const originalText = button.textContent;
+             button.disabled = true;
+-            button.textContent = '验证中...';
++            button.textContent = 'Проверка…';
+ 
+             fetch('/api/status', {
+                 headers: { 'X-API-Key': apiKey }
+             })
+             .then(response => {
+                 if (response.status === 401) {
+-                    alert('API密钥无效，请检查后重试');
++                    alert('Неверный ключ API. Проверьте его и повторите попытку.');
+                     return false;
+                 } else if (response.ok) {
+-                    alert('API密钥有效，已保存到本地');
++                    alert('Ключ API проверен и сохранён в браузере.');
+                     loadConfig();
+                     loadLogs();
+                     updateStatus();
+                     getVersionInfo();
+                     return true;
+                 } else {
+-                    throw new Error('验证失败');
++                    throw new Error('Ошибка проверки');
+                 }
+             })
+             .catch(error => {
+-                console.error('验证API密钥失败:', error);
+-                alert('验证API密钥时出错，但已保存到本地存储');
++                console.error('Ошибка проверки ключа API:', error);
++                alert('Ошибка проверки ключа API. Ключ сохранён в браузере.');
+             })
+             .finally(() => {
+                 button.disabled = false;
+                 button.textContent = originalText;
+             });
+         });
+-
+-        // 获取API密钥
+         function getApiKey() {
+             return localStorage.getItem('apiKey') || '';
+         }
+-
+-        // 添加API密钥到请求头
+         function addApiKeyHeader(headers = {}) {
+             const apiKey = getApiKey();
+             return { ...headers, 'X-API-Key': apiKey };
+         }
+-
+-        // 初始化编辑器
+         require(['vs/editor/editor.main'], function() {
+             monaco.languages.register({ id: 'yaml' });
+             monaco.languages.setMonarchTokensProvider('yaml', {
+@@ -533,26 +519,22 @@
+                 icon.className = 'bi bi-eye';
+             });
+         });
+-
+-        // 处理未授权响应
+         function handleUnauthorized(response, showAlert = true) {
+             if (response.status === 401) {
+                 if (showAlert) {
+-                    alert('API密钥无效或未提供，请检查您的API密钥');
++                    alert('Проверьте ключ API.');
+                 }
+                 return true;
+             }
+             return false;
+         }
+-
+-        // 加载配置
+         function loadConfig() {
+             return fetch('/api/config', {
+                 headers: addApiKeyHeader()
+             })
+             .then(response => {
+                 if (handleUnauthorized(response, false)) return;
+-                if (!response.ok) throw new Error('加载配置失败');
++                if (!response.ok) throw new Error('Ошибка загрузки конфигурации');
+                 return response.json();
+             })
+             .then(data => {
+@@ -560,11 +542,9 @@
+                 return data;
+             })
+             .catch(error => {
+-                console.error('加载配置失败:', error);
++                console.error('Ошибка загрузки конфигурации:', error);
+             });
+         }
+-
+-        // 保存配置
+         document.getElementById('saveConfig').addEventListener('click', function() {
+             const content = editor.getValue();
+ 
+@@ -574,23 +554,21 @@
+                 body: JSON.stringify({ content })
+             })
+             .then(response => {
+-                if (handleUnauthorized(response, true)) throw new Error('未授权');
++                if (handleUnauthorized(response, true)) throw new Error('Требуется авторизация');
+                 return response.json();
+             })
+             .then(data => {
+                 if (data.error) {
+-                    alert('保存失败: ' + data.error);
++                    alert('Ошибка сохранения: ' + data.error);
+                 } else {
+                     alert(data.message);
+                     updateStatus();
+                 }
+             })
+             .catch(error => {
+-                if (error.message !== '未授权') alert('保存失败: ' + error.message);
++                if (error.message !== 'Требуется авторизация') alert('Ошибка сохранения: ' + error.message);
+             });
+         });
+-
+-        // 重新加载配置
+         document.getElementById('reloadConfig').addEventListener('click', function() {
+             const button = this;
+             const icon = button.querySelector('i');
+@@ -600,10 +578,8 @@
+                 setTimeout(() => { icon.classList.remove('rotate-animation'); button.disabled = false; }, 500);
+             });
+         });
+-
+-        // 强制关闭
+         document.getElementById('forceClose').addEventListener('click', function() {
+-            if (!confirm('确定要强制停止当前阶段吗？已有结果将被保留。')) return;
++            if (!confirm('Остановить проверку? Ранее сохранённые результаты останутся доступны.')) return;
+ 
+             const button = this;
+             const icon = button.querySelector('i');
+@@ -616,13 +592,13 @@
+                 headers: addApiKeyHeader()
+             })
+             .then(response => {
+-                if (handleUnauthorized(response, true)) throw new Error('未授权');
++                if (handleUnauthorized(response, true)) throw new Error('Требуется авторизация');
+                 return response.json();
+             })
+             .catch(error => {
+-                if (error.message !== '未授权') {
+-                    console.error('强制停止失败:', error);
+-                    alert('强制停止失败: ' + error.message);
++                if (error.message !== 'Требуется авторизация') {
++                    console.error('Ошибка остановки:', error);
++                    alert('Ошибка остановки: ' + error.message);
+                 }
+             })
+             .finally(() => {
+@@ -630,7 +606,7 @@
+             });
+         });
+ 
+-        // 立即检测
++        // Запустить проверку
+         document.getElementById('triggerCheck').addEventListener('click', function() {
+             const button = this;
+             const icon = button.querySelector('i');
+@@ -643,30 +619,28 @@
+                 headers: addApiKeyHeader()
+             })
+             .then(response => {
+-                if (handleUnauthorized(response, true)) throw new Error('未授权');
++                if (handleUnauthorized(response, true)) throw new Error('Требуется авторизация');
+                 return response.json();
+             })
+             .then(data => { loadLogs(); })
+             .catch(error => {
+-                if (error.message !== '未授权') console.error('触发检测失败:', error);
++                if (error.message !== 'Требуется авторизация') console.error('Ошибка запуска проверки:', error);
+             })
+             .finally(() => {
+                 setTimeout(() => { icon.className = originalIcon; button.disabled = false; }, 500);
+             });
+         });
+-
+-        // 加载日志
+         function loadLogs() {
+             return fetch('/api/logs', {
+                 headers: addApiKeyHeader()
+             })
+             .then(response => {
+-                if (handleUnauthorized(response, false)) throw new Error('未授权');
++                if (handleUnauthorized(response, false)) throw new Error('Требуется авторизация');
+                 return response.json();
+             })
+             .then(data => {
+                 if (data.error) {
+-                    dom.logs.textContent = '加载日志失败: ' + data.error;
++                    dom.logs.textContent = 'Ошибка загрузки журнала: ' + data.error;
+                 } else {
+                     const isScrolledToBottom = dom.logs.scrollHeight - dom.logs.clientHeight <= dom.logs.scrollTop + 1;
+                     const fragment = document.createDocumentFragment();
+@@ -684,8 +658,8 @@
+                 return data;
+             })
+             .catch(error => {
+-                if (error.message !== '未授权') {
+-                    dom.logs.textContent = '加载日志失败: ' + error.message;
++                if (error.message !== 'Требуется авторизация') {
++                    dom.logs.textContent = 'Ошибка загрузки журнала: ' + error.message;
+                 }
+             });
+         }
+@@ -693,8 +667,6 @@
+         function escapeHtml(str) {
+             return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+         }
+-
+-        // 为日志添加颜色
+         const LOG_LEVEL_CLASS = { INF: 'log-info', ERR: 'log-error', WRN: 'log-warn', DBG: 'log-debug' };
+         function colorizeLog(log) {
+             log = escapeHtml(log);
+@@ -702,8 +674,6 @@
+             log = log.replace(/\b(INF|ERR|WRN|DBG)\b/, (m) => '<span class="' + LOG_LEVEL_CLASS[m] + '">' + m + '</span>');
+             return log;
+         }
+-
+-        // 刷新日志
+         document.getElementById('refreshLogs').addEventListener('click', function() {
+             const button = this;
+             const icon = button.querySelector('i');
+@@ -713,14 +683,9 @@
+                 setTimeout(() => { icon.classList.remove('rotate-animation'); button.disabled = false; }, 500);
+             });
+         });
+-
+-        // 缓存阶段步骤 DOM 元素
+         const phaseStepEls = [null, document.getElementById('phaseStep1'), document.getElementById('phaseStep2'), document.getElementById('phaseStep3')];
+         const phaseCountEls = [null, document.getElementById('phaseCount1'), document.getElementById('phaseCount2'), document.getElementById('phaseCount3')];
+-
+-        // 更新阶段步骤指示器
+         function updatePhaseSteps(phase, available, total, phaseResults) {
+-            // 检查是否有任何阶段结果
+             const hasResults = phaseResults && (phaseResults['1'] || phaseResults['2'] || phaseResults['3']);
+ 
+             if (phase === 0 && !hasResults) {
+@@ -739,17 +704,14 @@
+                 step.classList.remove('active', 'done');
+ 
+                 if (i < phase) {
+-                    // 已完成的阶段：用后端保存的结果
+                     step.classList.add('done');
+                     if (result) {
+                         count.textContent = label + ': ' + result.available + '/' + result.total;
+                     }
+                 } else if (i === phase) {
+-                    // 当前阶段：用实时数据
+                     step.classList.add('active');
+                     count.textContent = label + ': ' + available + '/' + total;
+                 } else if (phase === 0 && result) {
+-                    // 空闲时：显示上次结果
+                     step.classList.add('done');
+                     count.textContent = label + ': ' + result.available + '/' + result.total;
+                 } else {
+@@ -773,7 +735,7 @@
+                 if (on) {
+                     step.setAttribute('role', 'link');
+                     step.setAttribute('tabindex', '0');
+-                    step.setAttribute('title', '查看检测结果');
++                    step.setAttribute('title', 'Открыть результаты проверки');
+                 } else {
+                     step.removeAttribute('role');
+                     step.removeAttribute('tabindex');
+@@ -791,8 +753,6 @@
+                 window.location.href = '/admin/results';
+             }
+         });
+-
+-        // 更新进度条
+         function updateProgressBar(total, processed, available, phase, phaseResults) {
+             const percentTotal = total > 0 ? (processed / total * 100).toFixed(1) : 0;
+ 
+@@ -802,9 +762,7 @@
+ 
+             const percentSuccess = total > 0 ? (available / total * 100).toFixed(1) : 0;
+             dom.processPercent.textContent = percentSuccess + '%';
+-
+-            // 显示阶段对应的标签
+-            const label = (phase && PHASE_LABELS[phase]) ? PHASE_LABELS[phase].countLabel : '成功节点';
++            const label = (phase && PHASE_LABELS[phase]) ? PHASE_LABELS[phase].countLabel : 'Рабочих узлов';
+             if (dom.successLabel && dom.successText) {
+                 dom.successLabel.childNodes[0].textContent = label + ': ';
+                 if (available > 0) {
+@@ -815,25 +773,19 @@
+             }
+ 
+             dom.progressBarSuccess.style.width = percentSuccess + '%';
+-
+-            // 更新阶段指示器
+             updatePhaseSteps(phase, available, total, phaseResults);
+         }
+-
+-        // 重置进度条到初始状态
+         function resetProgress() {
+-            dom.progressText.textContent = 'N/A';
+-            dom.progressPercent.textContent = 'N/A';
+-            dom.processPercent.textContent = 'N/A';
++            dom.progressText.textContent = '—';
++            dom.progressPercent.textContent = '—';
++            dom.processPercent.textContent = '—';
+             dom.progressBarTotal.style.width = '0%';
+             dom.progressBarSuccess.style.width = '0%';
+             if (dom.successLabel) {
+-                dom.successLabel.childNodes[0].textContent = '成功节点: ';
+-                dom.successText.textContent = 'N/A';
++                dom.successLabel.childNodes[0].textContent = 'Рабочих узлов: ';
++                dom.successText.textContent = '—';
+             }
+         }
+-
+-        // 更新状态
+         // Pipeline stages run concurrently, so rows stay "active" with live counts.
+         // `done` counts items that finished the stage; `pass` counts items that moved on.
+         // When speed testing is off, the speed row stays visible but inactive with an
+@@ -842,9 +794,9 @@
+         function updatePipelineSteps(p, hasSpeed) {
+             dom.phaseSteps.style.display = 'flex';
+             const rows = [
+-                { idx: 1, label: '存活', pass: p.alivePass,  total: p.total, active: true },
+-                { idx: 2, label: '通过', pass: p.filterPass, total: p.alivePass, active: true },
+-                { idx: 3, label: '通过', pass: p.speedPass, total: p.filterPass, active: hasSpeed },
++                { idx: 1, label: 'Работают', pass: p.alivePass,  total: p.total, active: true },
++                { idx: 2, label: 'Прошли', pass: p.filterPass, total: p.alivePass, active: true },
++                { idx: 3, label: 'Прошли', pass: p.speedPass, total: p.filterPass, active: hasSpeed },
+             ];
+             for (const r of rows) {
+                 const step = phaseStepEls[r.idx];
+@@ -874,7 +826,7 @@
+             dom.progressBarSuccess.style.width = pctSuccess + '%';
+ 
+             if (dom.successLabel && dom.successText) {
+-                dom.successLabel.childNodes[0].textContent = '通过: ';
++                dom.successLabel.childNodes[0].textContent = 'Прошли: ';
+                 dom.successText.innerHTML = success > 0
+                     ? '<span class="success-highlight">' + success + '</span>/' + total
+                     : success + '/' + total;
+@@ -899,7 +851,7 @@
+             .then(data => {
+                 if (data) {
+                     if (data.checking) {
+-                        setStatus('running', 'bi-arrow-repeat rotate-animation', '正在检测中...');
++                        setStatus('running', 'bi-arrow-repeat rotate-animation', 'Идёт проверка…');
+ 
+                         if (data.pipeline) {
+                             updatePipelineBar(data.pipeline, !!data.hasSpeedTest);
+@@ -910,7 +862,21 @@
+                         }
+                         updateResultsLink(false);
+                     } else {
+-                        setStatus('idle', 'bi-check-circle-fill', '空闲');
++                        const last = data.lastRun || {};
++                        const messages = {
++                            success: 'Рабочих узлов: ' + last.nodeCount,
++                            empty: 'Проверка завершена. Рабочих узлов нет',
++                            failed: 'Последняя проверка завершилась ошибкой',
++                            interrupted: 'Последняя проверка прервана'
++                        };
++                        const finished = last.finishedAt
++                            ? ' · ' + new Date(last.finishedAt).toLocaleString('ru-RU')
++                            : '';
++                        setStatus(
++                            ['failed', 'interrupted'].includes(last.state) ? 'error' : 'idle',
++                            'bi-clock-history',
++                            (messages[last.state] || 'Ожидание') + finished
++                        );
+ 
+                         updatePhaseSteps(0, 0, 0, data.phaseResults);
+                         resetProgress();
+@@ -919,28 +885,20 @@
+                 }
+             })
+             .catch(error => {
+-                console.error('获取状态失败:', error);
+-                setStatus('error', 'bi-exclamation-triangle-fill', '获取状态失败');
++                console.error('Ошибка получения статуса:', error);
++                setStatus('error', 'bi-exclamation-triangle-fill', 'Ошибка получения статуса');
+                 resetProgress();
+             });
+         }
+-
+-        // 初始加载
+         updateStatus();
+         loadLogs();
+-
+-        // 检查API密钥
+         const apiKey = localStorage.getItem('apiKey');
+         if (!apiKey) {
+-            alert('请先输入API密钥以使用本系统');
++            alert('Введите ключ API для управления проверкой.');
+             dom.apiKey.focus();
+         }
+-
+-        // 定时刷新
+         setInterval(loadLogs, 10000);
+         setInterval(updateStatus, 3000);
+-
+-        // 获取版本信息
+         function getVersionInfo() {
+             fetch('/api/version', {
+                 headers: addApiKeyHeader()
+@@ -952,8 +910,8 @@
+                 }
+             })
+             .catch(error => {
+-                console.error('获取版本信息失败:', error);
+-                dom.versionInfo.textContent = '版本未知';
++                console.error('Ошибка получения версии:', error);
++                dom.versionInfo.textContent = 'Версия неизвестна';
+             });
+         }
+ 
+diff --git a/app/templates/results.html b/app/templates/results.html
+index c5f7040..de8ea26 100644
+--- a/app/templates/results.html
++++ b/app/templates/results.html
+@@ -1,9 +1,9 @@
+ <!DOCTYPE html>
+-<html lang="zh-CN">
++<html lang="ru-RU">
+ <head>
+     <meta charset="UTF-8">
+     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+-    <title>检测结果 - Subs Check</title>
++    <title>Результаты проверки · Subs Check</title>
+     <link href="/static/bootstrap/bootstrap.min.css" rel="stylesheet">
+     <link href="/static/bootstrap-icons/bootstrap-icons.css" rel="stylesheet">
+     <link href="/static/css/app.css" rel="stylesheet">
+@@ -342,11 +342,11 @@
+     <main class="page">
+         <div class="page-head">
+             <div class="min-w-0">
+-                <h1 class="page-title">检测结果</h1>
+-                <div class="page-sub" id="summary">加载中...</div>
++                <h1 class="page-title">Результаты проверки</h1>
++                <div class="page-sub" id="summary">Загрузка…</div>
+             </div>
+             <button id="openExport" class="btn btn-primary" type="button">
+-                <i class="bi bi-box-arrow-up-right"></i>导出订阅
++                <i class="bi bi-box-arrow-up-right"></i>Экспорт подписок
+             </button>
+         </div>
+ 
+@@ -357,33 +357,33 @@
+                 <div class="toolbar-row">
+                     <label class="search-box" for="searchInput">
+                         <i class="bi bi-search"></i>
+-                        <input type="search" id="searchInput" placeholder="搜索名称、服务器、SNI、IP 或解锁标签" autocomplete="off">
++                        <input type="search" id="searchInput" placeholder="Поиск по имени, серверу, SNI, IP или сервису" autocomplete="off">
+                     </label>
+-                    <select id="countrySelect" class="form-select form-select-sm filter-select" aria-label="地区">
+-                        <option value="">全部地区</option>
++                    <select id="countrySelect" class="form-select form-select-sm filter-select" aria-label="Страна">
++                        <option value="">Все страны</option>
+                     </select>
+-                    <button id="resetFilters" class="btn btn-link reset-link" type="button" hidden>清除筛选</button>
++                    <button id="resetFilters" class="btn btn-link reset-link" type="button" hidden>Сбросить фильтры</button>
+                     <div class="toolbar-count" id="countText"></div>
+                 </div>
+                 <div class="toolbar-row">
+-                    <span class="filter-label">协议</span>
++                    <span class="filter-label">Протокол</span>
+                     <div class="chip-group" id="typeChips"></div>
+                 </div>
+                 <div class="toolbar-row" id="mediaRow" hidden>
+-                    <span class="filter-label">解锁</span>
++                    <span class="filter-label">Доступ</span>
+                     <div class="chip-group" id="mediaChips"></div>
+                 </div>
+                 <div class="toolbar-row">
+-                    <span class="filter-label">特性</span>
++                    <span class="filter-label">Свойства</span>
+                     <div class="chip-group" id="featureChips"></div>
+                 </div>
+             </div>
+             <div id="nodeTable"></div>
+             <div id="emptyFilter" class="empty-filter" hidden>
+-                没有匹配的节点 · <a href="#" id="emptyReset">清除筛选</a>
++                Подходящих узлов нет · <a href="#" id="emptyReset">Сбросить фильтры</a>
+             </div>
+             <div id="tableFooter" class="table-footer" hidden>
+-                <button id="showMore" class="btn btn-ghost btn-sm" type="button">显示更多</button>
++                <button id="showMore" class="btn btn-ghost btn-sm" type="button">Показать ещё</button>
+             </div>
+         </div>
+     </main>
+@@ -394,21 +394,21 @@
+             <div class="modal-content">
+                 <div class="modal-header">
+                     <div>
+-                        <h5 class="modal-title" id="exportTitle">导出订阅</h5>
+-                        <div class="modal-sub">节点来自本轮检测结果，由内置 Sub-Store 转换为各客户端格式</div>
++                        <h5 class="modal-title" id="exportTitle">Экспорт подписок</h5>
++                        <div class="modal-sub">Встроенный Sub-Store преобразует результаты проверки в форматы клиентов.</div>
+                     </div>
+-                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
++                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Закрыть"></button>
+                 </div>
+                 <div class="modal-body" id="exportBody">
+                     <div id="exportDisabled" class="alert alert-warning" hidden>
+-                        <i class="bi bi-exclamation-triangle me-1"></i>未启用 sub-store（配置中 sub-store-port 为空），无法导出订阅。
++                        <i class="bi bi-exclamation-triangle me-1"></i>Для экспорта через встроенный Sub-Store укажите sub-store-port.
+                     </div>
+                     <div id="targetGroups" class="target-groups"></div>
+                     <div id="targetDetail" class="target-detail" hidden></div>
+                 </div>
+                 <div class="modal-footer-note">
+                     <i class="bi bi-lock"></i>
+-                    <span>生成需要 API 密钥；生成后链接无需密钥即可访问（与 /sub/ 相同），每轮检测完成后自动更新，重启后继续有效，停用后失效。</span>
++                    <span>Для создания ссылки нужен ключ API. Готовая ссылка доступна без ключа и обновляется после каждой проверки до отключения.</span>
+                 </div>
+             </div>
+         </div>
+@@ -426,27 +426,27 @@
+         };
+         const TYPE_ORDER = ['vless', 'vmess', 'trojan', 'ss', 'ssr', 'hysteria2', 'hysteria', 'tuic', 'anytls', 'wireguard', 'snell', 'socks5', 'http'];
+         const DETAIL_LABELS = {
+-            'cipher': '加密方式', 'flow': '流控', 'client-fingerprint': '客户端指纹', 'alpn': 'ALPN',
+-            'skip-cert-verify': '跳过证书验证', 'ws-path': 'WS 路径', 'ws-host': 'WS Host',
+-            'grpc-service-name': 'gRPC 服务名', 'h2-path': 'H2 路径', 'http-path': 'HTTP 路径',
+-            'plugin': '插件', 'obfs': '混淆', 'protocol': '协议参数', 'up': '上行带宽', 'down': '下行带宽',
+-            'ports': '端口跳跃', 'congestion-controller': '拥塞控制', 'udp-relay-mode': 'UDP 中继模式', 'version': '版本'
++            'cipher': 'Шифр', 'flow': 'Режим потока', 'client-fingerprint': 'Отпечаток клиента', 'alpn': 'ALPN',
++            'skip-cert-verify': 'Пропуск проверки сертификата', 'ws-path': 'WS путь', 'ws-host': 'WS Host',
++            'grpc-service-name': 'gRPC имя сервиса', 'h2-path': 'H2 путь', 'http-path': 'HTTP путь',
++            'plugin': 'Плагин', 'obfs': 'Обфускация', 'protocol': 'Параметр протокола', 'up': 'Скорость отдачи', 'down': 'Скорость загрузки',
++            'ports': 'Переключение портов', 'congestion-controller': 'Управление перегрузкой', 'udp-relay-mode': 'Режим ретрансляции UDP', 'version': 'Версия'
+         };
+         // Columns narrower than minWidth are hidden; their values move to the detail panel.
+         const COLUMNS = [
+-            { key: 'name', label: '名称', width: 'minmax(0, 1.6fr)', sort: 'name' },
+-            { key: 'type', label: '类型', width: '92px', sort: 'type', minWidth: 576 },
+-            { key: 'server', label: '服务器', width: 'minmax(0, 1.25fr)', sort: 'server', minWidth: 992 },
+-            { key: 'port', label: '端口', width: '64px', minWidth: 1200 },
++            { key: 'name', label: 'Имя', width: 'minmax(0, 1.6fr)', sort: 'name' },
++            { key: 'type', label: 'Тип', width: '92px', sort: 'type', minWidth: 576 },
++            { key: 'server', label: 'Сервер', width: 'minmax(0, 1.25fr)', sort: 'server', minWidth: 992 },
++            { key: 'port', label: 'Порт', width: '64px', minWidth: 1200 },
+             { key: 'sni', label: 'SNI', width: 'minmax(0, 1.1fr)', minWidth: 1200 },
+             { key: 'tls', label: 'TLS', width: '40px', minWidth: 992 },
+             { key: 'udp', label: 'UDP', width: '40px', minWidth: 992 },
+-            { key: 'media', label: '流媒体', width: 'minmax(0, 1.7fr)', sort: 'media', minWidth: 768, needsMedia: true },
+-            { key: 'speed', label: '速度', width: '150px', narrowWidth: '76px', sort: 'speed', needsSpeed: true },
++            { key: 'media', label: 'Стриминг', width: 'minmax(0, 1.7fr)', sort: 'media', minWidth: 768, needsMedia: true },
++            { key: 'speed', label: 'Скорость', width: '150px', narrowWidth: '76px', sort: 'speed', needsSpeed: true },
+             { key: 'chev', label: '', width: '20px' }
+         ];
+         const SORTERS = {
+-            name: function (a, b) { return (a.baseName || a.name).localeCompare(b.baseName || b.name, 'zh-CN', { numeric: true }); },
++            name: function (a, b) { return (a.baseName || a.name).localeCompare(b.baseName || b.name, 'ru-RU', { numeric: true }); },
+             type: function (a, b) { return a.type.localeCompare(b.type); },
+             server: function (a, b) { return a.server.localeCompare(b.server, undefined, { numeric: true }); },
+             media: function (a, b) { return a._unlocked.size - b._unlocked.size; },
+@@ -514,12 +514,12 @@
+             return fetch(path, Object.assign({}, options, { headers: headers })).then(function (resp) {
+                 return resp.json().catch(function () { return {}; }).then(function (body) {
+                     if (resp.status === 401) {
+-                        const err = new Error('API密钥无效或未提供');
++                        const err = new Error('Укажите действительный ключ API');
+                         err.unauthorized = true;
+                         throw err;
+                     }
+                     if (!resp.ok) {
+-                        const err = new Error(body.error || ('请求失败 (HTTP ' + resp.status + ')'));
++                        const err = new Error(body.error || ('Ошибка запроса (HTTP ' + resp.status + ')'));
+                         err.body = body;
+                         throw err;
+                     }
+@@ -537,9 +537,9 @@
+ 
+         function relTime(iso) {
+             const diff = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+-            if (diff < 60) return '刚刚';
+-            if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+-            if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
++            if (diff < 60) return 'только что';
++            if (diff < 3600) return Math.floor(diff / 60) + ' мин назад';
++            if (diff < 86400) return Math.floor(diff / 3600) + ' ч назад';
+             return formatDateTime(new Date(iso));
+         }
+ 
+@@ -574,16 +574,16 @@
+ 
+         function load() {
+             if (!getApiKey()) {
+-                dom.summary.textContent = '需要 API 密钥';
+-                showNotice('bi-key', '需要 API 密钥', '请先在<a href="/admin">控制台</a>输入并保存 API 密钥。');
++                dom.summary.textContent = 'Требуется ключ API';
++                showNotice('bi-key', 'Требуется ключ API', 'Сохраните ключ API в <a href="/admin">панели управления</a>.');
+                 return;
+             }
+             api('/api/results').then(setData).catch(function (err) {
+-                dom.summary.textContent = '加载失败';
++                dom.summary.textContent = 'Ошибка загрузки';
+                 if (err.unauthorized) {
+-                    showNotice('bi-key', 'API 密钥无效', '请回到<a href="/admin">控制台</a>重新输入 API 密钥。');
++                    showNotice('bi-key', 'Неверный ключ API', 'Введите ключ API заново в <a href="/admin">панели управления</a>.');
+                 } else {
+-                    showNotice('bi-exclamation-triangle', '加载检测结果失败', esc(err.message));
++                    showNotice('bi-exclamation-triangle', 'Ошибка загрузки результатов', esc(err.message));
+                 }
+             });
+         }
+@@ -591,14 +591,14 @@
+         function setData(data) {
+             const nodes = data.nodes || [];
+             if (!data.checkedAt) {
+-                dom.summary.textContent = '暂无检测结果';
+-                showNotice('bi-inbox', '暂无检测结果', '完成一轮检测后，可以在这里查看节点列表。');
++                dom.summary.textContent = 'Результатов пока нет';
++                showNotice('bi-inbox', 'Результатов пока нет', 'После завершения проверки здесь появится список узлов.');
+                 return;
+             }
+-            dom.summary.innerHTML = '完成于 ' + esc(formatDateTime(new Date(data.checkedAt))) +
+-                '<span class="sep">·</span>共 <span class="count">' + nodes.length + '</span> 个节点';
++            dom.summary.innerHTML = 'Завершено ' + esc(formatDateTime(new Date(data.checkedAt))) +
++                '<span class="sep">·</span>Всего <span class="count">' + nodes.length + '</span> узл.';
+             if (!nodes.length) {
+-                showNotice('bi-inbox', '本轮没有可用节点', '全部节点都未通过检测或被过滤。');
++                showNotice('bi-inbox', 'Рабочих узлов в этом цикле нет', 'Все узлы завершились ошибкой или были исключены фильтром.');
+                 return;
+             }
+ 
+@@ -667,8 +667,8 @@
+             const countries = Object.keys(countryCounts).sort(function (a, b) {
+                 return countryCounts[b] - countryCounts[a] || a.localeCompare(b);
+             });
+-            dom.country.innerHTML = '<option value="">全部地区</option>' + countries.map(function (c) {
+-                return '<option value="' + esc(c) + '">' + esc(c === '-' ? '未知' : c) + '（' + countryCounts[c] + '）</option>';
++            dom.country.innerHTML = '<option value="">Все страны</option>' + countries.map(function (c) {
++                return '<option value="' + esc(c) + '">' + esc(c === '-' ? 'Неизвестно' : c) + '（' + countryCounts[c] + '）</option>';
+             }).join('');
+         }
+ 
+@@ -750,8 +750,8 @@
+             const remaining = state.view.length - rows.length;
+             dom.emptyFilter.hidden = state.view.length > 0;
+             dom.tableFooter.hidden = remaining <= 0;
+-            dom.showMore.textContent = '显示更多（还有 ' + remaining + ' 个）';
+-            dom.countText.textContent = hasFilters() ? '匹配 ' + state.view.length + ' / ' + total + ' 个节点' : '';
++            dom.showMore.textContent = 'Показать ещё (осталось ' + remaining + ')';
++            dom.countText.textContent = hasFilters() ? 'Найдено ' + state.view.length + ' / ' + total + ' узл.' : '';
+             dom.resetFilters.hidden = !hasFilters();
+             syncChips();
+         }
+@@ -819,7 +819,7 @@
+                     case 'speed': {
+                         const pct = maxSpeed > 0 && n.speed ? Math.max(4, Math.round(n.speed / maxSpeed * 100)) : 0;
+                         html += '<div class="cell speed-cell"><div class="speed-bar"><span style="width: ' + pct + '%"></span></div>' +
+-                            '<span class="speed-text">' + formatSpeed(n.speed) + '</span></div>';
++                            '<span class="speed-text">' + (n.speedMeasured === false ? 'Не измерена' : formatSpeed(n.speed)) + '</span></div>';
+                         break;
+                     }
+                     case 'chev':
+@@ -833,21 +833,22 @@
+         }
+ 
+         function renderDetail(n, shown) {
+-            const fields = [['完整名称', n.name]];
+-            if (!shown.type) fields.push(['类型', n.type]);
+-            if (!shown.server) fields.push(['服务器', n.server]);
+-            if (!shown.port) fields.push(['端口', n.port]);
++            const fields = [['Полное имя', n.name]];
++            if (!shown.type) fields.push(['Тип', n.type]);
++            if (!shown.server) fields.push(['Сервер', n.server]);
++            if (!shown.port) fields.push(['Порт', n.port]);
+             if (!shown.sni) fields.push(['SNI', n.sni || '—']);
+-            if (!shown.tls) fields.push(['TLS', n.tls ? '是' : '否']);
+-            if (!shown.udp) fields.push(['UDP', n.udp ? '是' : '否']);
+-            fields.push(['传输', n.network + (n.reality ? ' · Reality' : '')]);
+-            if (n.ip) fields.push(['出口 IP', n.ip]);
+-            if (n.country) fields.push(['地区', n.country]);
+-            if (n.ipRisk) fields.push(['IP 风险', n.ipRisk]);
+-            if (n.subTag) fields.push(['订阅标签', n.subTag]);
++            if (!shown.tls) fields.push(['TLS', n.tls ? 'Да' : 'Нет']);
++            if (!shown.udp) fields.push(['UDP', n.udp ? 'Да' : 'Нет']);
++            fields.push(['Транспорт', n.network + (n.reality ? ' · Reality' : '')]);
++            if (n.latencyMs > 0) fields.push(['Задержка HTTPS', n.latencyMs + ' мс']);
++            if (n.ip) fields.push(['Выходной IP', n.ip]);
++            if (n.country) fields.push(['Страна', n.country]);
++            if (n.ipRisk) fields.push(['Риск IP', n.ipRisk]);
++            if (n.subTag) fields.push(['Метка подписки', n.subTag]);
+             (n.details || []).forEach(function (d) {
+                 let v = d.v;
+-                if (d.k === 'skip-cert-verify') v = v === 'true' ? '是' : '否';
++                if (d.k === 'skip-cert-verify') v = v === 'true' ? 'Да' : 'Нет';
+                 fields.push([DETAIL_LABELS[d.k] || d.k, v]);
+             });
+ 
+@@ -857,16 +858,16 @@
+                 }).join('') + '</div>';
+ 
+             if (state.data.mediaCheck && n.media && n.media.length) {
+-                html += '<div><div class="detail-title">流媒体解锁</div><div class="media-grid">' +
++                html += '<div><div class="detail-title">Доступ к стримингу</div><div class="media-grid">' +
+                     n.media.map(function (m) {
+                         return m.tag
+                             ? '<div class="media-item ok"><i class="bi bi-check-circle-fill"></i><span>' + esc(platformLabel(m.platform)) +
+                                 '</span><span class="media-tag">' + esc(m.tag) + '</span></div>'
+                             : '<div class="media-item no"><i class="bi bi-dash-circle"></i><span>' + esc(platformLabel(m.platform)) +
+-                                '</span><span class="media-tag">未解锁</span></div>';
++                                '</span><span class="media-tag">Недоступно</span></div>';
+                     }).join('') + '</div></div>';
+             }
+-            html += '</div><div class="detail-note"><i class="bi bi-lock"></i>密码、UUID 等凭据不在此页展示</div></div>';
++            html += '</div><div class="detail-note"><i class="bi bi-lock"></i>Учётные данные узлов скрыты.</div></div>';
+             return html;
+         }
+ 
+@@ -975,16 +976,16 @@
+         // ---------------- Export ----------------
+ 
+         const GROUPS = [
+-            { key: 'client', name: '代理客户端' },
+-            { key: 'core', name: '内核与通用格式' }
++            { key: 'client', name: 'Клиенты' },
++            { key: 'core', name: 'Ядра и универсальные форматы' }
+         ];
+         const STATE_META = {
+-            none: '未生成',
+-            ready: '已生成',
+-            outdated: '待更新',
+-            generating: '生成中',
+-            failed: '生成失败',
+-            preset: '每轮预生成'
++            none: 'Не создана',
++            ready: 'Готова',
++            outdated: 'Ожидает обновления',
++            generating: 'Создаётся',
++            failed: 'Ошибка создания',
++            preset: 'Создаётся каждый цикл'
+         };
+ 
+         const exp = {
+@@ -1044,7 +1045,7 @@
+                     const indicator = busy
+                         ? '<span class="spinner-border spinner-xs text-primary" role="status" aria-hidden="true"></span>'
+                         : '<span class="dot dot-' + esc(t.state) + '"></span>';
+-                    const label = t.preset && t.state === 'none' ? '尚未生成' : (busy ? '生成中' : STATE_META[t.state] || t.state);
++                    const label = t.preset && t.state === 'none' ? 'Ещё не создана' : (busy ? 'Создаётся' : STATE_META[t.state] || t.state);
+                     return '<button type="button" class="target-tile' + (t.id === exp.selected ? ' selected' : '') +
+                         '" data-target="' + esc(t.id) + '"><span class="tile-label ellipsis">' + esc(t.label) +
+                         (t.note ? '<small>' + esc(t.note) + '</small>' : '') + '</span>' +
+@@ -1065,58 +1066,58 @@
+             const hasFile = t.state === 'preset' || !!t.generatedAt;
+             const cooldown = cooldownLeft(t);
+             const stateKey = busy ? 'generating' : t.state;
+-            const stateLabel = t.preset && t.state === 'none' ? '尚未生成' : STATE_META[stateKey] || stateKey;
++            const stateLabel = t.preset && t.state === 'none' ? 'Ещё не создана' : STATE_META[stateKey] || stateKey;
+ 
+             let desc = '';
+             if (busy) {
+-                desc = '正在请求内置 Sub-Store 转换，可以关闭弹窗，完成后链接自动生效';
++                desc = 'Sub-Store преобразует результаты. Ссылка заработает автоматически.';
+             } else if (t.state === 'none') {
+                 desc = t.preset
+-                    ? '每轮检测完成时自动写入 ' + t.path + '（需要启用 sub-store）'
+-                    : '尚未生成。生成后这个链接才能访问，之后每轮检测完成自动更新，直到停用';
++                    ? 'После каждой проверки обновляется ' + t.path + ' (требуется Sub-Store)'
++                    : 'Создайте ссылку. Она будет обновляться до отключения.';
+             } else if (t.state === 'ready') {
+-                desc = relTime(t.generatedAt) + '生成 · ' + formatSize(t.size) + ' · 每轮检测完成后自动更新';
++                desc = relTime(t.generatedAt) + ' · ' + formatSize(t.size) + ' · обновляется после каждой проверки';
+             } else if (t.state === 'outdated') {
+-                desc = relTime(t.generatedAt) + '生成 · 内容来自上一轮检测，本轮检测完成后自动更新';
++                desc = relTime(t.generatedAt) + ' · результаты предыдущей проверки, обновление после завершения текущей';
+             } else if (t.state === 'failed') {
+-                desc = '生成失败：' + t.error + (t.generatedAt ? ' · 链接暂时提供' + relTime(t.generatedAt) + '生成的内容' : '');
++                desc = 'Ошибка создания：' + t.error + (t.generatedAt ? ' · доступен результат от ' + relTime(t.generatedAt) + '' : '');
+             } else if (t.state === 'preset') {
+-                desc = '每轮检测完成时写入 ' + t.path + ' · ' + relTime(t.generatedAt) + '更新 · ' + formatSize(t.size);
++                desc = 'После каждой проверки обновляется ' + t.path + ' · ' + relTime(t.generatedAt) + ' · ' + formatSize(t.size);
+             }
+ 
+             let primary;
+             if (!hasFile && !t.preset) {
+                 primary = '<button type="button" class="btn btn-primary" data-action="generate"' + (busy || pending || !exp.enabled ? ' disabled' : '') + '>' +
+-                    (busy ? '<span class="spinner-border spinner-xs me-1" aria-hidden="true"></span>生成中' : '<i class="bi bi-magic me-1"></i>生成链接') +
++                    (busy ? '<span class="spinner-border spinner-xs me-1" aria-hidden="true"></span>Создаётся' : '<i class="bi bi-magic me-1"></i>Создать ссылку') +
+                     '</button>';
+             } else {
+                 const copied = exp.copied === t.id + ':link';
+                 primary = '<button type="button" class="btn ' + (copied ? 'btn-success' : 'btn-primary') + '" data-action="copy-link"' +
+                     (hasFile ? '' : ' disabled') + '>' +
+-                    (copied ? '<i class="bi bi-check-lg me-1"></i>已复制' : '<i class="bi bi-copy me-1"></i>复制链接') + '</button>';
++                    (copied ? '<i class="bi bi-check-lg me-1"></i>Скопировано' : '<i class="bi bi-copy me-1"></i>Копировать ссылку') + '</button>';
+             }
+ 
+             const buttons = [];
+             if (hasFile) {
+                 const copiedContent = exp.copied === t.id + ':content';
+                 buttons.push('<button type="button" class="btn btn-outline-secondary btn-sm" data-action="copy-content">' +
+-                    (copiedContent ? '已复制内容' : '复制内容') + '</button>');
++                    (copiedContent ? 'Содержимое скопировано' : 'Копировать содержимое') + '</button>');
+             }
+             if (hasFile && !t.preset) {
+                 const disabled = busy || pending || cooldown > 0 || !exp.enabled;
+-                const label = t.state === 'failed' ? '重试' : '重新生成';
++                const label = t.state === 'failed' ? 'Повторить' : 'Создать заново';
+                 buttons.push('<button type="button" class="btn btn-outline-secondary btn-sm" data-action="generate"' + (disabled ? ' disabled' : '') + '>' +
+-                    '<i class="bi bi-arrow-clockwise me-1"></i>' + label + (cooldown > 0 ? '（' + cooldown + ' 秒）' : '') + '</button>');
++                    '<i class="bi bi-arrow-clockwise me-1"></i>' + label + (cooldown > 0 ? '（' + cooldown + ' с)' : '') + '</button>');
+             }
+             if (t.enabled && !t.preset) {
+-                buttons.push('<button type="button" class="btn btn-outline-danger btn-sm" data-action="disable"' + (pending ? ' disabled' : '') + '>停用</button>');
++                buttons.push('<button type="button" class="btn btn-outline-danger btn-sm" data-action="disable"' + (pending ? ' disabled' : '') + '>Отключить</button>');
+             }
+ 
+             return '<div class="target-head"><span class="name">' + esc(t.label) + '</span>' +
+                 (t.note ? '<span class="note">' + esc(t.note) + '</span>' : '') +
+                 '<span class="state-pill state-' + esc(stateKey) + '">' + esc(stateLabel) + '</span></div>' +
+                 '<div class="link-row"><div class="link-box mono" title="' + esc(url) + '">' + esc(url) + '</div>' + primary + '</div>' +
+-                (t.id === 'clash' ? '<div class="detail-warn">Clash 原版内核不支持 VLESS、Hysteria2、TUIC 等协议，这些节点会被跳过</div>' : '') +
++                (t.id === 'clash' ? '<div class="detail-warn">Оригинальное ядро Clash пропускает VLESS, Hysteria2, TUIC и другие несовместимые протоколы.</div>' : '') +
+                 (exp.message ? '<div class="detail-error">' + esc(exp.message) + '</div>' : '') +
+                 '<div class="action-row"><div class="action-desc">' + esc(desc) + '</div>' +
+                 (buttons.length ? '<div class="action-buttons">' + buttons.join('') + '</div>' : '') + '</div>';
+@@ -1138,7 +1139,7 @@
+                 ta.select();
+                 try {
+                     if (document.execCommand('copy')) resolve();
+-                    else reject(new Error('浏览器阻止了复制，请手动复制'));
++                    else reject(new Error('Браузер заблокировал копирование. Скопируйте вручную.'));
+                 } catch (e) {
+                     reject(e);
+                 } finally {
+@@ -1197,7 +1198,7 @@
+             if (action === 'generate') {
+                 mutate(t, 'POST');
+             } else if (action === 'disable') {
+-                if (window.confirm('停用后 ' + t.label + ' 的订阅链接将无法访问，也不再自动更新。确定停用吗？')) mutate(t, 'DELETE');
++                if (window.confirm('Отключить ссылку ' + t.label + '? Она перестанет открываться и обновляться.')) mutate(t, 'DELETE');
+             } else if (action === 'copy-link') {
+                 copyText(url).then(function () { markCopied(t.id + ':link'); }).catch(function (err) {
+                     exp.message = err.message;
+@@ -1212,7 +1213,7 @@
+                 }).then(copyText).then(function () {
+                     markCopied(t.id + ':content');
+                 }).catch(function (err) {
+-                    exp.message = '复制内容失败：' + err.message;
++                    exp.message = 'Ошибка копирования：' + err.message;
+                     renderExport();
+                 });
+             }
+diff --git a/config/config.example.yaml b/config/config.example.yaml
+index 07ddc11..d19b77c 100644
+--- a/config/config.example.yaml
++++ b/config/config.example.yaml
+@@ -1,97 +1,72 @@
+-# 是否显示进度
++# Показывать ход проверки.
+ print-progress: true
+ 
+-# 并发线程数（测活阶段使用此值）
++# Число одновременных проверок доступности.
+ concurrent: 50
+-# 流媒体检测并发数（默认等于concurrent）
++
++# Число одновременных проверок сервисов. По умолчанию используется concurrent.
+ media-concurrent: 20
+-# 测速并发数（默认等于concurrent）
+-# 建议设置较低值，避免并发抢带宽导致测速不准
++
++# Число одновременных замеров скорости. Низкое значение уменьшает влияние соседних замеров.
+ speed-concurrent: 20
+-# 是否打乱节点的测试顺序（仅影响测试先后，输出顺序保持订阅原序不变）
+-# 开启后可避免同机场相邻节点、同节点的多个协议被扎堆在同一时间窗口测试，
+-# 从而降低相邻IP一起出问题、互相干扰的概率
++
++# Перемешивать очередь проверок. Порядок результатов в подписке сохраняется.
+ shuffle-test-order: true
+-# 检查间隔(分钟)
+-# 必须大于0，小于等于0会设置间隔1分钟
++
++# Интервал проверки в минутах. Укажите положительное число.
+ check-interval: 120
+-# cron表达式，如果配置了此项，将忽略check-interval
+-# 支持标准cron表达式，如：
+-# "0 */2 * * *" 表示每2小时的整点执行
+-# "0 0 */2 * *" 表示每2天的0点执行
+-# "0 0 1 * *" 表示每月1日0点执行
+-# "*/30 * * * *" 表示每30分钟执行一次
++# Расписание из пяти полей. Если задано, используется вместо check-interval. Например, «0 */2 * * *» задаёт запуск каждые два часа.
+ # cron-expression: "*/30 * * * *"
+ 
+-# 保存几个成功的节点，为0代表不限制 
+-# 如果你的并发数量超过这个参数，那么成功的结果可能会大于这个数值
+-# success-limit <= success <= success-limit+concurrent
++# Ограничение числа рабочих узлов. 0 сохраняет все рабочие узлы.
+ success-limit: 0
+ 
+-# 超时时间(毫秒)(节点的最大延迟)
++# Тайм-аут проверки доступности в миллисекундах.
+ timeout: 5000
+-# 延迟测试URL
+-# 一些高级用法需要自己摸索，比如想要拒绝某些CF类节点，可将url替换为https://www.cloudflare.com
++
++# HTTPS-ресурс для проверки через прокси. Успешным считается ответ 2xx без перенаправления.
+ alive-test-url: https://cp.cloudflare.com/generate_204
+-# 测速地址(注意 并发数*节点速度<最大网速 否则测速结果不准确)
+-# 尽量不要使用Speedtest，Cloudflare提供的下载链接，因为很多节点屏蔽测速网站
+-# 如果找不到稳定的测速地址，可以自建测速地址
++
++# URL скачиваемого файла для замера скорости.
+ speed-test-url: https://github.com/AaronFeng753/Waifu2x-Extension-GUI/releases/download/v2.21.12/Waifu2x-Extension-GUI-v2.21.12-Portable.7z
+-# 最低测速结果舍弃(KB/s)
++
++# Порог скорости в КБ/с. В этой сборке скорость и доступность учитываются независимо.
+ min-speed: 512
+-# 下载测试时间(s)(与下载链接大小相关，默认最大测试10s)
++
++# Время замера скорости в секундах.
+ download-timeout: 10
+-# 单节点测速下载数据大小(MB)限制，0为不限
++
++# Предельный объём скачивания на узел в МБ. 0 снимает ограничение.
+ download-mb: 20
+-# 总下载速度速度限制(MB/s)，0为不限
++
++# Общий предел загрузки в МБ/с. 0 снимает ограничение.
+ total-speed-limit: 0
+ 
+-# 监听端口，用于直接返回节点信息，方便订阅转换
+-# http://127.0.0.1:8199/all.yaml
+-# 注意：为方便小白默认监听0.0.0.0:8199，请自行修改
+-# 更新需重启程序
++# Адрес и порт веб-интерфейса. Изменение требует перезапуска. На роутере используйте 127.0.0.1:8199.
+ listen-port: ":8199"
+ 
+-# 以节点IP查询位置重命名节点
+-# 质量差的节点可能造成IP查询失败，造成整体检查速度稍微变慢，默认true
++# Переименовывать узлы по сведениям о выходном IP.
+ rename-node: true
+-# 节点前缀，依赖rename-node为true才生效
++
++# Префикс имени узла при включённом rename-node.
+ node-prefix: ""
+ 
+-# 只测试指定协议的节点
++# Проверять перечисленные протоколы. Пустое значение разрешает все поддерживаемые.
+ node-type:
+   # - ss
+   # - vmess
+   # - vless
+ 
+-# 节点名称过滤，只有匹配任一正则表达式的节点才会被保留
+-# 如果为空则不过滤，所有通过测试的节点都会保留
+-# 注意：过滤在流媒体检测+重命名之后、测速之前进行。此时节点名称已包含
+-#       国家和媒体标签（如 NF-US、GPT⁺、IP 风险百分比），但**不包含速度标签**。
+-#       速度标签在测速通过后追加，不参与过滤。
++# Регулярные выражения для отбора по имени после переименования и проверки сервисов. Пустое значение сохраняет все рабочие узлы.
+ filter:
+-  # === 按地区过滤 ===
+-  # - "香港|HK|Hong Kong"        # 保留香港节点
+-  # - "新加坡|SG|Singapore"      # 保留新加坡节点
+-  # - "台湾|TW|Taiwan"           # 保留台湾节点
+-  #
+-  # === 按 IP 风险过滤（需开启 media-check 和 iprisk）===
+-  # - "\\|[0-4]?[0-9]%"          # 保留 IP 风险 < 50% 的节点
+-  # - "\\|[0-9]%\\|"             # 保留 IP 风险 < 10% 的节点（个位数）
+-  #
+-  # === 按平台解锁过滤（需开启 media-check）===
+-  # - "GPT⁺|GPT"                 # 保留解锁 OpenAI 的节点
+-  # - "NF"                       # 保留解锁 Netflix 的节点（NF=仅自制剧, NF-US=全解锁）
+-  # - "GM"                       # 保留解锁 Gemini 的节点
+-  # - "D\\+"                     # 保留解锁 Disney+ 的节点（D+=解锁但未知地区, D+-US=解锁并知道地区）
+-  # - "YT-"                      # 保留解锁 YouTube Premium 的节点
+-  # - "CL-"                      # 保留解锁 Claude 的节点
+-  # - "SP-"                      # 保留解锁 Spotify 的节点
+-
+-# 是否开启流媒体检测，其中IP欺诈依赖重命名
++
++# Проверять доступность сервисов.
+ media-check: false
+-# 流媒体检测超时时间(秒)，未设置则默认为10秒
++
++# Тайм-аут проверки сервисов в секундах.
+ media-check-timeout: 5
++
++# Сервисы, которые проверяются при включённом media-check.
+ platforms:
+   - iprisk
+   - tiktok
+@@ -103,132 +78,104 @@ platforms:
+   - claude
+   - spotify
+ 
+-# 保留最近N天内可用的历史节点（天）
+-# 开启后每次检测会保存节点快照到 output/history/ 目录
+-# 下次检测时会将历史节点加入待测队列重新检测，通过的节点才会保留到输出中
+-# 过期的历史文件会自动清理
+-# 0 = 关闭此功能
++# Сколько дней хранить снимки рабочих узлов для повторной проверки. 0 отключает снимки.
+ keep-days: 0
+ 
+-# 输出目录
+-# 如果为空，则为程序所在目录的config目录
++# Каталог результатов. При пустом значении используется каталог конфигурации.
+ output-dir: ""
+ 
+-# 是否启用Web控制面板
+-# 如果为false，则不启动Web控制界面，仅启动订阅服务相关接口
+-# 访问地址：http://127.0.0.1:8199/admin
++# Включить веб-интерфейс по адресу /admin.
+ enable-web-ui: true
+-# 填写Web控制面板的api-key，如果为空，则自动生成
+-# 配置文件为空时，支持使用环境变量设置 API_KEY
++
++# Ключ веб-интерфейса. При пустом значении читается API_KEY из окружения или генерируется ключ.
+ api-key: ""
+ 
+-# 检测完成后执行的回调脚本路径
+-# 脚本将在检测完成后执行，可用于自定义通知或其他操作
+-# 例如: "/path/to/your/script.sh" 或 'C:\path\to\your\script.bat'
+-# Linux请在脚本开头添加对应的：#!/bin/bash、#!/bin/sh、#!/usr/bin/env bash 等，编写标准的脚本
+-# 注意如果使用docker，目前docker使用的alpine，只有sh，不支持bash
++# Команда, запускаемая по завершении проверки. Укажите путь к исполняемому скрипту.
+ callback-script: ""
+ 
+-# 填写搭建的apprise API server 地址
+-# https://notify.xxxx.us.kg/notify
++# Адрес сервера уведомлений Apprise.
+ apprise-api-server: ""
+-# 填写通知目标
+-# 支持100+ 个通知渠道，详细格式请参照 https://github.com/caronc/apprise
+-recipient-url: 
+-  # telegram格式：tgram://{bot_token}/{chat_id}
+-  # - tgram://xxxxxx/-1002149239223
+-  # 钉钉格式：dingtalk://{Secret}@{ApiKey}
+-  # - dingtalk://xxxxxx@xxxxxxx
+-# 自定义通知标题
+-notify-title: "🔔 节点状态更新"
+-
+-# sub-store的启动端口，为空则不启动sub-store
+-# 更新需重启程序，不可监听局域网IP，只有三种写法 :8299, 127.0.0.1:8299, 0.0.0.0:8299
+-# sub-store-port: ":8299"
++
++# Адреса получателей Apprise. Синтаксис зависит от канала уведомлений.
++recipient-url:
++
++# Заголовок уведомления.
++notify-title: "🔔 Обновление состояния узлов"
++
++# Порт встроенного Sub-Store. В сборке для OpenWrt встроенный Sub-Store отключён.
+ sub-store-port: ":8299"
+-# sub-store自定义访问路径，必须以/开头，后续访问订阅也要带上此路径
+-# 设置path之后，还可以开启订阅分享功能，无需暴露真实的path
+-# sub-store-path: "/path"
++
++# Путь к встроенному Sub-Store, начинается с /.
+ sub-store-path: ""
+-# 以下配置去查看sub-store相关的教程：https://hub.docker.com/r/xream/sub-store
+-# sub-store同步gist定时任务
+-# 定时任务指定时将订阅/文件上传到私有 Gist. 在前端, 叫做 同步 或 同步配置.
+-# 55 23 * * * 每天 23 点 55 分(避开部分机场后端每天0点定时重启)
++
++# Расписание синхронизации встроенного Sub-Store с закрытым Gist.
+ sub-store-sync-cron: ""
+-# 定时更新订阅
+-# SUB_STORE_PRODUCE_CRON 在后台定时处理订阅. 格式为 0 */2 * * *,sub,a;0 */3 * * *,col,b
+-# 即每 2 小时处理一次单条订阅 a, 每 3 小时处理一次组合订阅 b.
++
++# Расписание подготовки подписок встроенным Sub-Store.
+ sub-store-produce-cron: ""
+-# sub-store推送服务地址
+-# 例如：Brak: "SUB_STORE_PUSH_SERVICE=https://api.day.app/XXXXXXXXXXXX/[推送标题]/[推送内容]"
+-# 注意：仅需修改 XXXXXXXXXXXX 为自己的 token，[推送标题]/[推送内容] 会被sub-store自动替换为对应的内容
++
++# Адрес службы уведомлений встроенного Sub-Store.
+ sub-store-push-service: ""
+ 
+ 
+-# 覆写订阅的url，这个的作用是生成带指定规则的mihomo/clash.meta订阅链接
+-# 防止网络不好，所以现在内置，依赖:8199端口
+-# 如果你想替换其他的自定义覆写文件，自己命名后放在output目录，然后更改此URL后缀即可
++# Шаблон правил для экспорта подписок Mihomo и Clash Meta.
+ mihomo-overwrite-url: "http://127.0.0.1:8199/sub/ACL4SSR_Online_Full.yaml"
+ 
+-# 保存方法
+-# 目前支持的保存方法: r2, local, gist, webdav, s3
++# Способ сохранения результатов. Поддерживаются r2, local, gist, webdav, s3.
+ save-method: local
+ 
+-# webdav
++# Базовый HTTPS-адрес WebDAV с завершающим /.
+ webdav-url: "https://example.com/dav/"
++
++# Пользователь WebDAV.
+ webdav-username: "admin"
++
++# Пароль WebDAV.
+ webdav-password: "admin"
+ 
+-# gist id
++# Идентификатор Gist.
+ github-gist-id: ""
+-# github token
++
++# Токен GitHub.
+ github-token: ""
+-# github api mirror
++
++# Зеркало API GitHub.
+ github-api-mirror: ""
+ 
+-# 将测速结果推送到Worker的地址
++# Адрес Worker для отправки результатов.
+ worker-url: https://example.worker.dev
+-# Worker令牌
++
++# Токен Worker.
+ worker-token: 1234567890
+ 
+-# 将测速结果推送到S3/Minio的地址
+ s3-endpoint: "127.0.0.1:9000"
+-# S3的访问凭证
+ s3-access-id: "ak"
+ s3-secret-key: "sk"
+-# S3的Bucket名称
+ s3-bucket: "public"
+-# 是否使用SSL
+ s3-use-ssl: false
+-# 默认自动判断dns还是path，但一些云厂商不遵循规范，所以有时需要手动设置
+-# 可选值：auto, path, dns
+ s3-bucket-lookup: "auto"
+ 
+-# 重试次数(获取订阅失败后重试次数)
++# Число повторов при ошибке загрузки подписки.
+ sub-urls-retry: 3
+-# 订阅下载并发数(控制同时拉取多少个订阅链接)
++
++# Число одновременных загрузок подписок.
+ sub-urls-concurrent: 2
+-# 获取订阅时使用的UA；如果设置random将会使用随机UA获取订阅
+-# sub-urls-get-ua: "random"
++
++# User-Agent при загрузке подписок. Значение random выбирает случайный заголовок для запроса.
+ sub-urls-get-ua: "clash.meta (https://github.com/beck-8/subs-check)"
+-# Github Proxy，获取订阅使用，结尾要带的 /
+-# github-proxy: "https://ghfast.top/"
++
++# Зеркало GitHub для загрузки подписок. Адрес должен оканчиваться на /.
+ github-proxy: ""
+-# 此参数更通用，适用于拉取代理、消息推送、文件上传等等
+-# 写法跟环境变量一样。修改需重启生效
+-# proxy: "http://username:password@192.168.1.1:7890"
+-# proxy: "socks5://username:password@192.168.1.1:7890"
++
++# Общий прокси для загрузок и публикации. Изменение требует перезапуска.
+ proxy: ""
+-# 符合条件节点数量的占比，低于此值会将订阅链接打印出来，用于排查质量差的订阅
++
++# Порог доли рабочих узлов для диагностики качества источника.
+ success-rate: 0
+ 
+-# 是否允许 IPv6/AAAA 解析和连接
+ ipv6: true
+ 
+-# DNS 配置，支持 udp/tcp/tls/https/quic 协议
+-# enable=false 使用系统 DNS；enable=true 使用以下自定义 DNS
+-# enable=true 三字段可留空，按 proxy-server-nameserver→nameserver→default-nameserver 链回落
+-# default-nameserver 用作 bootstrap 必须是纯 IP
++# Настройки DNS. При enable: false используется системный резолвер. При включении поддерживаются udp, tcp, tls, https, quic. Начальные DNS-серверы указываются IP-адресами.
+ dns:
+   enable: false
+   proxy-server-nameserver:
+@@ -239,33 +186,12 @@ dns:
+     - 223.5.5.5
+     - 119.29.29.29
+ 
+-# 远程订阅清单地址；用于集中维护多个订阅链接，避免频繁修改本地文件
+-# 支持两种格式：
+-# 1) 纯文本：按行分隔，支持 # 注释与空行
+-# 2) YAML/JSON：字符串数组 ["https://...", "https://..."]
+-# 支持时间占位符与 github-proxy，例如包含 {Ymd}、{Y-m-d}
++# URL списков подписок. Поддерживаются текст по одному URL на строку и массив строк YAML/JSON.
+ sub-urls-remote:
+-  # - https://example.com/sub-list.txt
+-  # - https://example.com/sub-list.yaml
+   - https://raw.githubusercontent.com/beck-8/sub-urls/refs/heads/main/%E5%B0%8F%E8%80%8C%E7%BE%8E.txt
+ 
+-# 订阅地址 支持 clash/mihomo/v2ray/base64 格式的订阅链接
+-# 如果用户想明确使用clash类型，那可以在支持的订阅链接结尾加上 &flag=clash.meta
+-# github 链接可自己添加ghproxy使用；订阅链接支持 HTTP_PROXY HTTPS_PROXY 环境变量加速拉取
+-# 如果用户想区分节点来源，可在订阅链接结尾加上 #备注 ，备注字段会自动加到节点命名结尾
++# Подписки Clash, Mihomo или наборы URI, в том числе в Base64. Поддерживаются подстановки даты {Ymd}, {Y-m-d} и смещения {Ymd-1}, {Y-m-d+1}.
+ sub-urls:
+-  # - https://example.com/sub.txt
+-  # - https://example.com/sub2.txt
+-  # - https://example.com/sub?token=43fa8f0dc9bb00dcfec2afb21b14378a
+-  # - https://example.com/sub?token=43fa8f0dc9bb00dcfec2afb21b14378a?flag=clash.meta
+-    # 所有时间占位符均支持 ±N 天偏移，例如 {Ymd-1} 表示昨天、{Y-m-d+1} 表示明天
+-  # - https://raw.githubusercontent.com/example/repo/main/config/{Ymd}.yaml
+-  # - https://raw.githubusercontent.com/example/repo/main/daily/daily-{Y}-{m}-{d}.yaml
+-  # - https://raw.githubusercontent.com/example/repo/main/config/{Ymd-1}.yaml
+-  # - https://raw.githubusercontent.com/example/repo/main/daily/daily-{Y-m-d+1}.yaml
+-  # - https://example.com/sub.txt#我是备注我是备注
+-  # 打开这个就可以把上次可用的节点再次测一次
+-  # - "http://127.0.0.1:8199/sub/all.yaml"
+   - "https://raw.githubusercontent.com/firefoxmmx2/v2rayshare_subcription/main/subscription/clash_sub.yaml"
+   - "https://raw.githubusercontent.com/Q3dlaXpoaQ/V2rayN_Clash_Node_Getter/refs/heads/main/APIs/sc0.yaml"
+   - "https://raw.githubusercontent.com/mahdibland/SSAggregator/master/sub/sub_merge_yaml.yml"
+diff --git a/export/export.go b/export/export.go
+index 608ea0e..567d428 100644
+--- a/export/export.go
++++ b/export/export.go
+@@ -52,9 +52,9 @@ const (
+ )
+ 
+ var (
+-	ErrUnknownTarget = errors.New("不支持的导出格式")
+-	ErrNotGenerated  = errors.New("该格式尚未生成，请在管理页面的导出订阅中生成")
+-	ErrPreset        = errors.New("该格式每轮检测完成后自动生成，无需手动生成")
++	ErrUnknownTarget = errors.New("Формат экспорта не поддерживается")
++	ErrNotGenerated  = errors.New("Создайте подписку этого формата в разделе «Экспорт подписок»")
++	ErrPreset        = errors.New("Этот формат обновляется автоматически после каждого цикла")
+ )
+ 
+ // CooldownError is returned when a target was generated too recently.
+@@ -63,7 +63,7 @@ type CooldownError struct {
+ }
+ 
+ func (e *CooldownError) Error() string {
+-	return fmt.Sprintf("操作过于频繁，请 %d 秒后再试", int(math.Ceil(e.Remaining.Seconds())))
++	return fmt.Sprintf("Повторите операцию через %d с", int(math.Ceil(e.Remaining.Seconds())))
+ }
+ 
+ // Target is an exportable subscription format.
+@@ -99,12 +99,12 @@ var targets = []Target{
+ 	lazy("stash", "Stash", "client", "", "Stash", textContent),
+ 	lazy("surfboard", "Surfboard", "client", "", "Surfboard", textContent),
+ 	lazy("egern", "Egern", "client", "", "Egern", textContent),
+-	preset("mihomo", "Mihomo", "完整配置", "mihomo.yaml"),
+-	lazy("clashmeta", "Clash.Meta", "core", "仅节点", "ClashMeta", textContent),
++	preset("mihomo", "Mihomo", "Полная конфигурация", "mihomo.yaml"),
++	lazy("clashmeta", "Clash.Meta", "core", "Только узлы", "ClashMeta", textContent),
+ 	lazy("clash", "Clash", "core", "", "Clash", textContent),
+ 	lazy("sing-box", "sing-box", "core", "", "sing-box", "application/json; charset=utf-8"),
+ 	preset("v2ray", "V2Ray", "Base64", "base64.txt"),
+-	lazy("uri", "URI", "core", "逐行链接", "URI", textContent),
++	lazy("uri", "URI", "core", "По одной ссылке на строку", "URI", textContent),
+ }
+ 
+ // Lookup finds a target by id.
+@@ -301,7 +301,7 @@ func (c *Cache) Disable(id string) (Status, error) {
+ 	c.mu.Unlock()
+ 
+ 	if err != nil {
+-		return c.status(t), fmt.Errorf("删除缓存文件失败: %w", err)
++		return c.status(t), fmt.Errorf("Ошибка удаления файла из кеша: %w", err)
+ 	}
+ 	return c.status(t), nil
+ }
+@@ -377,20 +377,20 @@ func (e entry) before(o entry) bool {
+ // writeTemp writes data to a private temp file in the cache dir; publish makes it visible.
+ func (c *Cache) writeTemp(id string, data []byte) (string, error) {
+ 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
+-		return "", fmt.Errorf("写入缓存文件失败: %w", err)
++		return "", fmt.Errorf("Ошибка записи файла в кеш: %w", err)
+ 	}
+ 	f, err := os.CreateTemp(c.dir, ".tmp-"+id+"-*")
+ 	if err != nil {
+-		return "", fmt.Errorf("写入缓存文件失败: %w", err)
++		return "", fmt.Errorf("Ошибка записи файла в кеш: %w", err)
+ 	}
+ 	if _, err := f.Write(data); err != nil {
+ 		f.Close()
+ 		os.Remove(f.Name())
+-		return "", fmt.Errorf("写入缓存文件失败: %w", err)
++		return "", fmt.Errorf("Ошибка записи файла в кеш: %w", err)
+ 	}
+ 	if err := f.Close(); err != nil {
+ 		os.Remove(f.Name())
+-		return "", fmt.Errorf("写入缓存文件失败: %w", err)
++		return "", fmt.Errorf("Ошибка записи файла в кеш: %w", err)
+ 	}
+ 	return f.Name(), nil
+ }
+@@ -402,7 +402,7 @@ func (c *Cache) publish(id string, gen uint64, tmp string) error {
+ 	cur.path = filepath.Join(c.dir, fmt.Sprintf("%s.g%d.%d", id, cur.gen, cur.nano))
+ 	if err := os.Rename(tmp, cur.path); err != nil {
+ 		os.Remove(tmp)
+-		return fmt.Errorf("写入缓存文件失败: %w", err)
++		return fmt.Errorf("Ошибка записи файла в кеш: %w", err)
+ 	}
+ 	// Remove only older files; a newer round may have finished first.
+ 	// On Windows a file being served can't be removed; the next publish retries.
+@@ -580,17 +580,17 @@ func fetchFromSubStore(ctx context.Context, platform string) ([]byte, error) {
+ 	if resp.StatusCode != http.StatusOK {
+ 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+ 		slog.Debug(fmt.Sprintf("sub-store 转换 %s 失败, 状态码: %d, 响应: %s", platform, resp.StatusCode, body))
+-		return nil, fmt.Errorf("sub-store 返回 HTTP %d", resp.StatusCode)
++		return nil, fmt.Errorf("Sub-Store вернул HTTP %d", resp.StatusCode)
+ 	}
+ 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxContentSize+1))
+ 	if err != nil {
+-		return nil, fmt.Errorf("读取 sub-store 响应失败: %w", err)
++		return nil, fmt.Errorf("Ошибка чтения ответа Sub-Store: %w", err)
+ 	}
+ 	if len(data) > maxContentSize {
+-		return nil, fmt.Errorf("转换结果超过 %d MB", maxContentSize>>20)
++		return nil, fmt.Errorf("Результат преобразования превышает %d МиБ", maxContentSize>>20)
+ 	}
+ 	if len(data) == 0 {
+-		return nil, errors.New("sub-store 返回了空内容")
++		return nil, errors.New("Sub-Store вернул пустой ответ")
+ 	}
+ 	return data, nil
+ }
+diff --git a/main.go b/main.go
+index c345f34..481dc4e 100644
+--- a/main.go
++++ b/main.go
+@@ -10,10 +10,10 @@ import (
+ 
+ func main() {
+ 	application := app.New(fmt.Sprintf("%s-%s", Version, CurrentCommit))
+-	slog.Info(fmt.Sprintf("当前版本: %s-%s", Version, CurrentCommit))
++	slog.Info(fmt.Sprintf("Версия: %s-%s", Version, CurrentCommit))
+ 
+ 	if err := application.Initialize(); err != nil {
+-		slog.Error(fmt.Sprintf("初始化失败: %v", err))
++		slog.Error(fmt.Sprintf("Ошибка инициализации: %v", err))
+ 		os.Exit(1)
+ 	}
+ 
