@@ -1,0 +1,1651 @@
+diff --git a/check/source_audit.go b/check/source_audit.go
+--- a/check/source_audit.go
++++ b/check/source_audit.go
+@@ -1,302 +1,318 @@
+-package check
+-
+-import (
+-	"encoding/csv"
+-	"encoding/hex"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+-	"net/http"
+-	"net/url"
+-	"os"
+-	"path/filepath"
+-	"sort"
+-	"strconv"
+-	"strings"
+-	"sync"
+-	"time"
+-
+-	"github.com/beck-8/subs-check/config"
+-	proxyutils "github.com/beck-8/subs-check/proxy"
+-)
+-
+-type auditSource struct {
+-	url, status string
+-	parsed int
+-}
+-type auditNode struct {
+-	protocol, network, server, port string
+-	sources map[string]struct{}
+-	checked, alive, measured bool
+-	reason string
+-	latency int64
+-	speed int
+-}
+-type sourceAudit struct {
+-	dir string
+-	start time.Time
+-	mu sync.Mutex
+-	sources map[string]*auditSource
+-	nodes map[string]*auditNode
+-	unidentified int
+-	previousFailures map[string]struct{}
+-	control *LabControl
+-	quality *qualitySettings
+-	qualityResults map[string]qualityOutcome
+-}
+-
+-func newSourceAudit(base string) (*sourceAudit, error) {
+-	if base == "" { return nil, nil }
+-	previous, err := loadPreviousFailures(os.Getenv("SUB_CHECK_HISTORY_DIR"), time.Now())
+-	if err != nil { return nil, err }
+-	control,err:=ReadLabControl()
+-	if err!=nil{return nil,err}
+-	quality:=control.Quality
+-	if err := os.MkdirAll(base, 0700); err != nil { return nil, err }
+-	dir, err := os.MkdirTemp(base, "run-"+time.Now().UTC().Format("20060102-150405")+"-")
+-	if err != nil { return nil, err }
+-	return &sourceAudit{dir:dir, start:time.Now(), sources:map[string]*auditSource{}, nodes:map[string]*auditNode{}, previousFailures:previous, control:control, quality:quality, qualityResults:map[string]qualityOutcome{}}, nil
+-}
+-
+-func (a *sourceAudit) source(raw, status string, count int) {
+-	if a == nil { return }
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	id := sourceID(raw)
+-	display := raw
+-	if u, err := url.Parse(raw); err == nil {
+-		u.User = nil
+-		u.Fragment = ""
+-		if u.RawQuery != "" { u.RawQuery = ""; u.ForceQuery = false; display = u.String()+" [query omitted]" } else { display = u.String() }
+-	}
+-	a.sources[id] = &auditSource{url:display, status:status, parsed:count}
+-}
+-
+-func auditField(v any) string {
+-	if v == nil { return "" }
+-	return fmt.Sprint(v)
+-}
+-
+-func (a *sourceAudit) add(p map[string]any) {
+-	server, _ := p["server"].(string)
+-	id := proxyutils.ConfigID(p)
+-	if server == "" || id == "" { a.unidentified++; return }
+-	raw, _ := p["sub_url"].(string)
+-	sid := sourceID(raw)
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	if a.sources[sid] == nil { a.sources[sid] = &auditSource{status:"history_or_unknown"} }
+-	n := a.nodes[id]
+-	if n == nil {
+-		n = &auditNode{protocol:auditField(p["type"]), network:auditField(p["network"]), server:server, port:auditField(p["port"]), sources:map[string]struct{}{}}
+-		a.nodes[id] = n
+-	}
+-	n.sources[sid] = struct{}{}
+-}
+-
+-// A previous failure is a scheduling decision, not a fresh test result.
+-// A previous successful node must always be rechecked.
+-func (a *sourceAudit) deferPreviousFailure(p map[string]any) bool {
+-	if a == nil || len(a.previousFailures) == 0 { return false }
+-	id := proxyutils.ConfigID(p)
+-	if _, ok := a.previousFailures[id]; !ok { return false }
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	n := a.nodes[id]
+-	if n == nil { return false }
+-	n.reason = "deferred_previous_failure"
+-	return true
+-}
+-
+-// Import one fully checked round from the same lab/network. Reports with
+-// unidentified input records are allowed only if every identified row was checked.
+-// Expired history fails open (all candidates are tested).
+-func loadPreviousFailures(dir string, now time.Time) (map[string]struct{}, error) {
+-	if dir == "" { return nil, nil }
+-	data, err := os.ReadFile(filepath.Join(dir,"status.json"))
+-	if err != nil { return nil, err }
+-	var s struct {
+-		Finished time.Time `json:"finished"`
+-		Unique int `json:"unique"`
+-		Checked int `json:"checked"`
+-		Alive int `json:"alive"`
+-	}
+-	if err := json.Unmarshal(data,&s); err != nil { return nil, err }
+-	if s.Finished.IsZero() || s.Finished.After(now.Add(5*time.Minute)) || s.Unique <= 0 || s.Checked != s.Unique || s.Alive < 0 || s.Alive > s.Checked {
+-		return nil, fmt.Errorf("history is not a fully checked identified round")
+-	}
+-	if now.Sub(s.Finished) > 24*time.Hour { return nil,nil }
+-	f,err:=os.Open(filepath.Join(dir,"nodes.csv"))
+-	if err!=nil{return nil,err}
+-	defer f.Close()
+-	r:=csv.NewReader(f)
+-	header,err:=r.Read()
+-	if err!=nil{return nil,err}
+-	if len(header)<8 || strings.TrimPrefix(header[0],"\ufeff")!="config_id" || header[5]!="checked" || header[6]!="alive" || header[7]!="reason" {
+-		return nil,fmt.Errorf("invalid history CSV header")
+-	}
+-	seen:=make(map[string]struct{},s.Unique)
+-	failed:=make(map[string]struct{},s.Checked-s.Alive)
+-	alive:=0
+-	for {
+-		row,err:=r.Read()
+-		if err==io.EOF{break}
+-		if err!=nil{return nil,err}
+-		id:=row[0]
+-		if _,err:=hex.DecodeString(id); len(id)!=64 || err!=nil || row[5]!="true" { return nil,fmt.Errorf("invalid history row") }
+-		if _,ok:=seen[id];ok{return nil,fmt.Errorf("duplicate history ID")}
+-		seen[id]=struct{}{}
+-		switch row[6] {
+-		case "true": alive++
+-		case "false":
+-			if row[7]=="" || row[7]=="deferred_previous_failure" {return nil,fmt.Errorf("missing historical failure")}
+-			failed[id]=struct{}{}
+-		default:return nil,fmt.Errorf("invalid history result")
+-		}
+-	}
+-	if len(seen)!=s.Unique || alive!=s.Alive {return nil,fmt.Errorf("history counts mismatch")}
+-	return failed,nil
+-}
+-
+-func (a *sourceAudit) probe(p map[string]any, failure string) {
+-	id := proxyutils.ConfigID(p)
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	if n := a.nodes[id]; n != nil { n.checked = true; n.alive = failure == ""; n.reason = failure }
+-}
+-
+-func (a *sourceAudit) latency(p map[string]any, d time.Duration) {
+-	id := proxyutils.ConfigID(p)
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	if n := a.nodes[id]; n != nil { n.latency = d.Milliseconds() }
+-}
+-
+-func (n *auditNode) fast() bool { return n.alive && n.measured && n.speed >= 250 && n.latency <= 1500 }
+-
+-func auditSpeed(client *http.Client, target string) (int, error) {
+-	u, err := url.Parse(target)
+-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil { return 0, fmt.Errorf("invalid HTTPS speed URL") }
+-	expected := int64(config.GlobalConfig.DownloadMB) << 20
+-	if expected <= 0 || expected > 32<<20 { return 0, fmt.Errorf("invalid speed payload size") }
+-	timeout := time.Duration(config.GlobalConfig.DownloadTimeout)*time.Second
+-	if timeout <= 0 { timeout = 15*time.Second }
+-	c := *client
+-	c.Timeout = timeout
+-	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+-	req, err := http.NewRequest(http.MethodGet, target, nil)
+-	if err != nil { return 0, err }
+-	req.Header.Set("Accept-Encoding", "identity")
+-	start := time.Now()
+-	resp, err := c.Do(req)
+-	if err != nil { return 0, err }
+-	defer resp.Body.Close()
+-	if resp.StatusCode != http.StatusOK { return 0, fmt.Errorf("unexpected speed HTTP status: %d", resp.StatusCode) }
+-	if resp.ContentLength >= 0 && resp.ContentLength != expected { return 0, fmt.Errorf("unexpected content length") }
+-	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, expected+1))
+-	if err != nil || n != expected { return 0, fmt.Errorf("incomplete or unexpected speed payload") }
+-	return int(float64(n)/1024/time.Since(start).Seconds()), nil
+-}
+-
+-type auditCounts struct { unique, checked, alive, measured, fast, exclusiveAlive, exclusiveFast int }
+-
+-func auditSafe(s string) string {
+-	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
+-	t := strings.TrimSpace(s)
+-	if t != "" && strings.ContainsRune("=+-@", rune(t[0])) { return "'"+s }
+-	return s
+-}
+-
+-func writeAuditCSV(path string, header []string, emit func(func([]string) error) error) error {
+-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+-	if err != nil { return err }
+-	defer f.Close()
+-	if _, err := f.WriteString("\ufeff"); err != nil { return err }
+-	w := csv.NewWriter(f)
+-	if err := w.Write(header); err != nil { return err }
+-	err = emit(func(row []string) error {
+-		for i := range row { row[i] = auditSafe(row[i]) }
+-		return w.Write(row)
+-	})
+-	w.Flush()
+-	if err != nil { return err }
+-	if err := w.Error(); err != nil { return err }
+-	return f.Close()
+-}
+-
+-func (a *sourceAudit) finish(results []Result, roundErr error) error {
+-	for _, r := range results {
+-		if n := a.nodes[proxyutils.ConfigID(r.Proxy)]; n != nil {
+-			n.latency = r.Latency.Milliseconds()
+-			n.measured, n.speed = r.SpeedMeasured, r.Speed
+-		}
+-	}
+-	counts := map[string]*auditCounts{}
+-	for sid := range a.sources { counts[sid] = &auditCounts{} }
+-	ids := make([]string,0,len(a.nodes))
+-	checked, alive, measured, fast, deferred := 0,0,0,0,0
+-	failures:=map[string]int{}
+-	protocols:=map[string]*[3]int{}
+-	latencyHistogram:=make([]int,6)
+-	sourceStatus:=map[string]int{}
+-	parsed:=0
+-	for _,s:=range a.sources{sourceStatus[s.status]++;parsed+=s.parsed}
+-	for id,n := range a.nodes {
+-		ids = append(ids,id)
+-		if n.checked { checked++ } else if n.reason=="deferred_previous_failure" { deferred++ }
+-		proto:=n.protocol;if proto==""{proto="unknown"}
+-		pc:=protocols[proto];if pc==nil{pc=&[3]int{};protocols[proto]=pc}
+-		if n.checked{pc[0]++;if !n.alive{failures[n.reason]++}}else if n.reason=="deferred_previous_failure"{pc[2]++}
+-		if n.alive { alive++;pc[1]++;idx:=0;for _,v:=range []int64{250,500,1000,2000,5000}{if n.latency>=v{idx++}};latencyHistogram[idx]++ }
+-		if n.measured { measured++ }
+-		if n.fast() { fast++ }
+-		for sid := range n.sources {
+-			c := counts[sid]; c.unique++
+-			if n.checked { c.checked++ }
+-			if n.alive { c.alive++; if len(n.sources)==1 { c.exclusiveAlive++ } }
+-			if n.measured { c.measured++ }
+-			if n.fast() { c.fast++; if len(n.sources)==1 { c.exclusiveFast++ } }
+-		}
+-	}
+-	sort.Strings(ids)
+-	sids := make([]string,0,len(counts))
+-	for sid := range counts { sids=append(sids,sid) }
+-	sort.Slice(sids,func(i,j int)bool{
+-		x,y:=counts[sids[i]],counts[sids[j]]
+-		if x.exclusiveFast!=y.exclusiveFast { return x.exclusiveFast>y.exclusiveFast }
+-		if x.exclusiveAlive!=y.exclusiveAlive { return x.exclusiveAlive>y.exclusiveAlive }
+-		if x.alive!=y.alive { return x.alive>y.alive }
+-		return sids[i]<sids[j]
+-	})
+-	atoi:=strconv.Itoa
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"sources.csv"),[]string{"source_id","url","status","parsed","unique","checked","alive","alive_percent","speed_measured","fast","exclusive_alive","exclusive_fast"},func(write func([]string)error)error{
+-		for _,sid:=range sids{
+-			s,c:=a.sources[sid],counts[sid]
+-			pct:=""
+-			if c.checked>0 { pct=fmt.Sprintf("%.2f",100*float64(c.alive)/float64(c.checked)) }
+-			if err:=write([]string{sid,s.url,s.status,atoi(s.parsed),atoi(c.unique),atoi(c.checked),atoi(c.alive),pct,atoi(c.measured),atoi(c.fast),atoi(c.exclusiveAlive),atoi(c.exclusiveFast)});err!=nil{return err}
+-		}
+-		return nil
+-	});err!=nil{return err}
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"nodes.csv"),[]string{"config_id","protocol","transport","server","port","checked","alive","reason","latency_ms","speed_KiB_s","speed_measured","fast","source_count"},func(write func([]string)error)error{
+-		for _,id:=range ids{
+-			n:=a.nodes[id];lat,speed:="",""
+-			if n.alive{lat=strconv.FormatInt(n.latency,10)}
+-			if n.measured{speed=atoi(n.speed)}
+-			if err:=write([]string{id,n.protocol,n.network,n.server,n.port,strconv.FormatBool(n.checked),strconv.FormatBool(n.alive),n.reason,lat,speed,strconv.FormatBool(n.measured),strconv.FormatBool(n.fast()),atoi(len(n.sources))});err!=nil{return err}
+-		}
+-		return nil
+-	});err!=nil{return err}
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"memberships.csv"),[]string{"config_id","source_id"},func(write func([]string)error)error{
+-		for _,id:=range ids{for sid:=range a.nodes[id].sources{if err:=write([]string{id,sid});err!=nil{return err}}}
+-		return nil
+-	});err!=nil{return err}
+-	if a.quality != nil {
+-		if err := a.writeQuality(results,roundErr==nil && checked+deferred==len(ids)); err != nil { return err }
+-	}
+-	state:="complete"
+-	if roundErr!=nil || checked+deferred!=len(ids) || a.unidentified!=0 { state="incomplete" }
+-	data,err:=json.MarshalIndent(map[string]any{"state":state,"started":a.start,"finished":time.Now(),"sources":len(sids),"unique":len(ids),"checked":checked,"deferred_previous_failure":deferred,"alive":alive,"speed_measured":measured,"fast":fast,"unidentified":a.unidentified,"fast_min_KiB_s":250,"fast_max_latency_ms":1500,"parsed":parsed,"failure_reasons":failures,"protocols":protocols,"latency_histogram":latencyHistogram,"source_status":sourceStatus},"","  ")
+-	if err!=nil{return err}
+-	return os.WriteFile(filepath.Join(a.dir,"status.json"),data,0600)
+-}
++package check
++
++import (
++	"encoding/csv"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++	proxyutils "github.com/beck-8/subs-check/proxy"
++)
++
++type auditSource struct {
++	url, status string
++	parsed int
++}
++type auditNode struct {
++	protocol, network, server, port string
++	sources map[string]struct{}
++	checked, alive, measured bool
++	reason string
++	latency int64
++	speed int
++}
++type sourceAudit struct {
++	dir string
++	start time.Time
++	mu sync.Mutex
++	sources map[string]*auditSource
++	nodes map[string]*auditNode
++	unidentified int
++	previousFailures map[string]struct{}
++	control *LabControl
++	quality *qualitySettings
++	qualityResults map[string]qualityOutcome
++	store *labStore
++	storeErr error
++}
++
++func newSourceAudit(base string) (*sourceAudit, error) {
++	if base == "" { return nil, nil }
++	previous, err := loadPreviousFailures(os.Getenv("SUB_CHECK_HISTORY_DIR"), time.Now())
++	if err != nil { return nil, err }
++	control,err:=ReadLabControl()
++	if err!=nil{return nil,err}
++	quality:=control.Quality
++	if err := os.MkdirAll(base, 0700); err != nil { return nil, err }
++	dir, err := os.MkdirTemp(base, "run-"+time.Now().UTC().Format("20060102-150405")+"-")
++	if err != nil { return nil, err }
++	store,err:=openLabStore(base,control,filepath.Base(dir))
++	if err!=nil{return nil,err}
++	return &sourceAudit{store:store,dir:dir, start:time.Now(), sources:map[string]*auditSource{}, nodes:map[string]*auditNode{}, previousFailures:previous, control:control, quality:quality, qualityResults:map[string]qualityOutcome{}}, nil
++}
++
++func (a *sourceAudit) source(raw, status string, count int) {
++	if a == nil { return }
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	id := sourceID(raw)
++	display := raw
++	if u, err := url.Parse(raw); err == nil {
++		u.User = nil
++		u.Fragment = ""
++		if u.RawQuery != "" { u.RawQuery = ""; u.ForceQuery = false; display = u.String()+" [query omitted]" } else { display = u.String() }
++	}
++	a.sources[id] = &auditSource{url:display, status:status, parsed:count}
++}
++
++func auditField(v any) string {
++	if v == nil { return "" }
++	return fmt.Sprint(v)
++}
++
++func (a *sourceAudit) add(p map[string]any) {
++	server, _ := p["server"].(string)
++	id := proxyutils.ConfigID(p)
++	if server == "" || id == "" { a.unidentified++; return }
++	raw, _ := p["sub_url"].(string)
++	sid := sourceID(raw)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if a.sources[sid] == nil { a.sources[sid] = &auditSource{status:"history_or_unknown"} }
++	n := a.nodes[id]
++	if n == nil {
++		n = &auditNode{protocol:auditField(p["type"]), network:auditField(p["network"]), server:server, port:auditField(p["port"]), sources:map[string]struct{}{}}
++		a.nodes[id] = n
++	}
++	n.sources[sid] = struct{}{}
++}
++
++// A previous failure is a scheduling decision, not a fresh test result.
++// A previous successful node must always be rechecked.
++func (a *sourceAudit) deferPreviousFailure(p map[string]any) bool {
++	if a == nil || (a.control!=nil && a.control.ForceFull) { return false }
++	id := proxyutils.ConfigID(p)
++	_,old:=a.previousFailures[id]
++	deferIt:=old
++	if a.store!=nil {
++		due,known,e:=a.store.due(id,time.Now())
++		if e!=nil{a.rememberStoreError(e);return false}
++		if known{deferIt=!due}
++	}
++	if !deferIt{return false}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	n := a.nodes[id]
++	if n == nil { return false }
++	n.reason = "deferred_previous_failure"
++	return true
++}
++
++// Import one fully checked round from the same lab/network. Reports with
++// unidentified input records are allowed only if every identified row was checked.
++// Expired history fails open (all candidates are tested).
++func loadPreviousFailures(dir string, now time.Time) (map[string]struct{}, error) {
++	if dir == "" { return nil, nil }
++	data, err := os.ReadFile(filepath.Join(dir,"status.json"))
++	if err != nil { return nil, err }
++	var s struct {
++		Finished time.Time `json:"finished"`
++		Unique int `json:"unique"`
++		Checked int `json:"checked"`
++		Alive int `json:"alive"`
++	}
++	if err := json.Unmarshal(data,&s); err != nil { return nil, err }
++	if s.Finished.IsZero() || s.Finished.After(now.Add(5*time.Minute)) || s.Unique <= 0 || s.Checked != s.Unique || s.Alive < 0 || s.Alive > s.Checked {
++		return nil, fmt.Errorf("history is not a fully checked identified round")
++	}
++	if now.Sub(s.Finished) > 24*time.Hour { return nil,nil }
++	f,err:=os.Open(filepath.Join(dir,"nodes.csv"))
++	if err!=nil{return nil,err}
++	defer f.Close()
++	r:=csv.NewReader(f)
++	header,err:=r.Read()
++	if err!=nil{return nil,err}
++	if len(header)<8 || strings.TrimPrefix(header[0],"\ufeff")!="config_id" || header[5]!="checked" || header[6]!="alive" || header[7]!="reason" {
++		return nil,fmt.Errorf("invalid history CSV header")
++	}
++	seen:=make(map[string]struct{},s.Unique)
++	failed:=make(map[string]struct{},s.Checked-s.Alive)
++	alive:=0
++	for {
++		row,err:=r.Read()
++		if err==io.EOF{break}
++		if err!=nil{return nil,err}
++		id:=row[0]
++		if _,err:=hex.DecodeString(id); len(id)!=64 || err!=nil || row[5]!="true" { return nil,fmt.Errorf("invalid history row") }
++		if _,ok:=seen[id];ok{return nil,fmt.Errorf("duplicate history ID")}
++		seen[id]=struct{}{}
++		switch row[6] {
++		case "true": alive++
++		case "false":
++			if row[7]=="" || row[7]=="deferred_previous_failure" {return nil,fmt.Errorf("missing historical failure")}
++			failed[id]=struct{}{}
++		default:return nil,fmt.Errorf("invalid history result")
++		}
++	}
++	if len(seen)!=s.Unique || alive!=s.Alive {return nil,fmt.Errorf("history counts mismatch")}
++	return failed,nil
++}
++
++func (a *sourceAudit) probe(p map[string]any, failure string) {
++	id := proxyutils.ConfigID(p)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if n := a.nodes[id]; n != nil { n.checked = true; n.alive = failure == ""; n.reason = failure }
++	if a.store!=nil{if e:=a.store.probe(id,p,failure,time.Now());e!=nil&&a.storeErr==nil{a.storeErr=e}}
++}
++
++func (a *sourceAudit) latency(p map[string]any, d time.Duration) {
++	id := proxyutils.ConfigID(p)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if n := a.nodes[id]; n != nil { n.latency = d.Milliseconds() }
++	if a.store!=nil{if e:=a.store.latency(id,d.Milliseconds());e!=nil&&a.storeErr==nil{a.storeErr=e}}
++}
++
++func (n *auditNode) fast() bool { return n.alive && n.measured && n.speed >= 250 && n.latency <= 1500 }
++
++func auditSpeed(client *http.Client, target string) (int, error) {
++	u, err := url.Parse(target)
++	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil { return 0, fmt.Errorf("invalid HTTPS speed URL") }
++	expected := int64(config.GlobalConfig.DownloadMB) << 20
++	if expected <= 0 || expected > 32<<20 { return 0, fmt.Errorf("invalid speed payload size") }
++	timeout := time.Duration(config.GlobalConfig.DownloadTimeout)*time.Second
++	if timeout <= 0 { timeout = 15*time.Second }
++	c := *client
++	c.Timeout = timeout
++	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	req, err := http.NewRequest(http.MethodGet, target, nil)
++	if err != nil { return 0, err }
++	req.Header.Set("Accept-Encoding", "identity")
++	start := time.Now()
++	resp, err := c.Do(req)
++	if err != nil { return 0, err }
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK { return 0, fmt.Errorf("unexpected speed HTTP status: %d", resp.StatusCode) }
++	if resp.ContentLength >= 0 && resp.ContentLength != expected { return 0, fmt.Errorf("unexpected content length") }
++	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, expected+1))
++	if err != nil || n != expected { return 0, fmt.Errorf("incomplete or unexpected speed payload") }
++	return int(float64(n)/1024/time.Since(start).Seconds()), nil
++}
++
++type auditCounts struct { unique, checked, alive, measured, fast, exclusiveAlive, exclusiveFast int }
++
++func auditSafe(s string) string {
++	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
++	t := strings.TrimSpace(s)
++	if t != "" && strings.ContainsRune("=+-@", rune(t[0])) { return "'"+s }
++	return s
++}
++
++func writeAuditCSV(path string, header []string, emit func(func([]string) error) error) error {
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++	if err != nil { return err }
++	defer f.Close()
++	if _, err := f.WriteString("\ufeff"); err != nil { return err }
++	w := csv.NewWriter(f)
++	if err := w.Write(header); err != nil { return err }
++	err = emit(func(row []string) error {
++		for i := range row { row[i] = auditSafe(row[i]) }
++		return w.Write(row)
++	})
++	w.Flush()
++	if err != nil { return err }
++	if err := w.Error(); err != nil { return err }
++	return f.Close()
++}
++
++func (a *sourceAudit) rememberStoreError(e error){a.mu.Lock();defer a.mu.Unlock();if a.storeErr==nil{a.storeErr=e}}
++func (a *sourceAudit) finish(results []Result, roundErr error) error {
++	if a.store!=nil{defer a.store.close();if e:=a.store.memberships(a.nodes,a.sources);e!=nil&&a.storeErr==nil{a.storeErr=e}}
++	if a.storeErr!=nil{return fmt.Errorf("persistent result storage: %w",a.storeErr)}
++	for _, r := range results {
++		if n := a.nodes[proxyutils.ConfigID(r.Proxy)]; n != nil {
++			n.latency = r.Latency.Milliseconds()
++			n.measured, n.speed = r.SpeedMeasured, r.Speed
++		}
++	}
++	counts := map[string]*auditCounts{}
++	for sid := range a.sources { counts[sid] = &auditCounts{} }
++	ids := make([]string,0,len(a.nodes))
++	checked, alive, measured, fast, deferred := 0,0,0,0,0
++	failures:=map[string]int{}
++	protocols:=map[string]*[3]int{}
++	latencyHistogram:=make([]int,6)
++	sourceStatus:=map[string]int{}
++	parsed:=0
++	for _,s:=range a.sources{sourceStatus[s.status]++;parsed+=s.parsed}
++	for id,n := range a.nodes {
++		ids = append(ids,id)
++		if n.checked { checked++ } else if n.reason=="deferred_previous_failure" { deferred++ }
++		proto:=n.protocol;if proto==""{proto="unknown"}
++		pc:=protocols[proto];if pc==nil{pc=&[3]int{};protocols[proto]=pc}
++		if n.checked{pc[0]++;if !n.alive{failures[n.reason]++}}else if n.reason=="deferred_previous_failure"{pc[2]++}
++		if n.alive { alive++;pc[1]++;idx:=0;for _,v:=range []int64{250,500,1000,2000,5000}{if n.latency>=v{idx++}};latencyHistogram[idx]++ }
++		if n.measured { measured++ }
++		if n.fast() { fast++ }
++		for sid := range n.sources {
++			c := counts[sid]; c.unique++
++			if n.checked { c.checked++ }
++			if n.alive { c.alive++; if len(n.sources)==1 { c.exclusiveAlive++ } }
++			if n.measured { c.measured++ }
++			if n.fast() { c.fast++; if len(n.sources)==1 { c.exclusiveFast++ } }
++		}
++	}
++	sort.Strings(ids)
++	sids := make([]string,0,len(counts))
++	for sid := range counts { sids=append(sids,sid) }
++	sort.Slice(sids,func(i,j int)bool{
++		x,y:=counts[sids[i]],counts[sids[j]]
++		if x.exclusiveFast!=y.exclusiveFast { return x.exclusiveFast>y.exclusiveFast }
++		if x.exclusiveAlive!=y.exclusiveAlive { return x.exclusiveAlive>y.exclusiveAlive }
++		if x.alive!=y.alive { return x.alive>y.alive }
++		return sids[i]<sids[j]
++	})
++	atoi:=strconv.Itoa
++	if err:=writeAuditCSV(filepath.Join(a.dir,"sources.csv"),[]string{"source_id","url","status","parsed","unique","checked","alive","alive_percent","speed_measured","fast","exclusive_alive","exclusive_fast"},func(write func([]string)error)error{
++		for _,sid:=range sids{
++			s,c:=a.sources[sid],counts[sid]
++			pct:=""
++			if c.checked>0 { pct=fmt.Sprintf("%.2f",100*float64(c.alive)/float64(c.checked)) }
++			if err:=write([]string{sid,s.url,s.status,atoi(s.parsed),atoi(c.unique),atoi(c.checked),atoi(c.alive),pct,atoi(c.measured),atoi(c.fast),atoi(c.exclusiveAlive),atoi(c.exclusiveFast)});err!=nil{return err}
++		}
++		return nil
++	});err!=nil{return err}
++	if err:=writeAuditCSV(filepath.Join(a.dir,"nodes.csv"),[]string{"config_id","protocol","transport","server","port","checked","alive","reason","latency_ms","speed_KiB_s","speed_measured","fast","source_count"},func(write func([]string)error)error{
++		for _,id:=range ids{
++			n:=a.nodes[id];lat,speed:="",""
++			if n.alive{lat=strconv.FormatInt(n.latency,10)}
++			if n.measured{speed=atoi(n.speed)}
++			if err:=write([]string{id,n.protocol,n.network,n.server,n.port,strconv.FormatBool(n.checked),strconv.FormatBool(n.alive),n.reason,lat,speed,strconv.FormatBool(n.measured),strconv.FormatBool(n.fast()),atoi(len(n.sources))});err!=nil{return err}
++		}
++		return nil
++	});err!=nil{return err}
++	if err:=writeAuditCSV(filepath.Join(a.dir,"memberships.csv"),[]string{"config_id","source_id"},func(write func([]string)error)error{
++		for _,id:=range ids{for sid:=range a.nodes[id].sources{if err:=write([]string{id,sid});err!=nil{return err}}}
++		return nil
++	});err!=nil{return err}
++	if a.quality != nil {
++		if err := a.writeQuality(results,roundErr==nil && checked+deferred==len(ids)); err != nil { return err }
++	}
++	state:="complete"
++	if roundErr!=nil || checked+deferred!=len(ids) || a.unidentified!=0 { state="incomplete" }
++	data,err:=json.MarshalIndent(map[string]any{"state":state,"started":a.start,"finished":time.Now(),"sources":len(sids),"unique":len(ids),"checked":checked,"deferred_previous_failure":deferred,"alive":alive,"speed_measured":measured,"fast":fast,"unidentified":a.unidentified,"fast_min_KiB_s":250,"fast_max_latency_ms":1500,"parsed":parsed,"failure_reasons":failures,"protocols":protocols,"latency_histogram":latencyHistogram,"source_status":sourceStatus},"","  ")
++	if err!=nil{return err}
++	return os.WriteFile(filepath.Join(a.dir,"status.json"),data,0600)
++}
+diff --git a/check/quality_lab.go b/check/quality_lab.go
+--- a/check/quality_lab.go
++++ b/check/quality_lab.go
+@@ -1,246 +1,267 @@
+-package check
+-
+-import (
+-	"bytes"
+-	"crypto/sha256"
+-	"encoding/hex"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+-	"math"
+-	"net/http"
+-	"net/netip"
+-	"net/url"
+-	"os"
+-	"path/filepath"
+-	"sort"
+-	"strconv"
+-	"strings"
+-	"time"
+-
+-	"github.com/beck-8/subs-check/config"
+-	proxyutils "github.com/beck-8/subs-check/proxy"
+-	"gopkg.in/yaml.v3"
+-)
+-
+-type qualityTarget struct {
+-	URL string `json:"url"`
+-	Marker string `json:"marker"`
+-	SHA256 string `json:"sha256"`
+-	MinBytes int64 `json:"min_bytes"`
+-}
+-type qualitySettings struct {
+-	Targets []qualityTarget `json:"targets"`
+-	SmallURL string `json:"small_url"`
+-	LargeURL string `json:"large_url"`
+-	MinMbps float64 `json:"min_mbps"`
+-	TimeoutSeconds int `json:"timeout_seconds"`
+-	SmallMinMbps float64 `json:"small_min_mbps"`
+-	RepeatCount int `json:"repeat_count"`
+-	NameTemplate string `json:"name_template"`
+-	PreferredCountries []string `json:"preferred_countries"`
+-	Profiles []labProfile `json:"profiles"`
+-}
+-type qualityOutcome struct {
+-	stage string
+-	content, repeats int
+-	small, large float64
+-}
+-func validQualityURL(raw string) bool {
+-	u,err:=url.Parse(raw)
+-	return err==nil && u.Scheme=="https" && u.Hostname()!="" && u.User==nil && u.Fragment==""
+-}
+-func loadQualitySettings(path string) (*qualitySettings,error) {
+-	if path==""{return nil,nil}
+-	data,err:=readQualityFile(path,1<<20)
+-	if err!=nil{return nil,err}
+-	var q qualitySettings
+-	if err=json.Unmarshal(bytes.TrimPrefix(data,[]byte{0xef,0xbb,0xbf}),&q);err!=nil{return nil,err}
+-	return validateQuality(&q)
+-}
+-func validateQuality(q *qualitySettings)(*qualitySettings,error){
+-	if q.RepeatCount==0 {q.RepeatCount=2}
+-	if q.NameTemplate=="" {q.NameTemplate="{flag}{country}_{index}"}
+-	if q.PreferredCountries==nil {q.PreferredCountries=[]string{"EE","FI","LV","LT","SE","NL","CZ","BE"}}
+-	if q.RepeatCount<1||q.RepeatCount>5||q.SmallMinMbps<0||q.SmallMinMbps>q.MinMbps||len(q.NameTemplate)>160||!validNameTemplate(q.NameTemplate)||!validCountries(q.PreferredCountries)||!validProfiles(q.Profiles){return nil,fmt.Errorf("invalid naming, profile or repeat settings")}
+-	if len(q.Targets)<1 || len(q.Targets)>5 || q.TimeoutSeconds<3 || q.TimeoutSeconds>30 || q.MinMbps<=0 || q.MinMbps>1000 || !validQualityURL(q.SmallURL) || !validQualityURL(q.LargeURL) || q.SmallURL==q.LargeURL {
+-		return nil,fmt.Errorf("invalid quality settings")
+-	}
+-	hosts:=map[string]bool{}
+-	for _,t:=range q.Targets {
+-		if !validQualityURL(t.URL) || (t.Marker=="" && t.SHA256=="") || t.MinBytes<1 || t.MinBytes>2<<20 {return nil,fmt.Errorf("invalid quality target")}
+-		if t.SHA256!="" {if _,e:=hex.DecodeString(t.SHA256);e!=nil||len(t.SHA256)!=64{return nil,fmt.Errorf("invalid SHA256")}}
+-		u,_:=url.Parse(t.URL)
+-		host:=strings.ToLower(u.Hostname())
+-		if hosts[host]{return nil,fmt.Errorf("duplicate quality host")}
+-		hosts[host]=true
+-	}
+-	return q,nil
+-}
+-func readQualityFile(path string, max int64)([]byte,error){
+-	f,e:=os.Open(path);if e!=nil{return nil,e};defer f.Close()
+-	b,e:=io.ReadAll(io.LimitReader(f,max+1));if e!=nil{return nil,e}
+-	if int64(len(b))>max{return nil,fmt.Errorf("quality input too large")}
+-	return b,nil
+-}
+-func loadQualityInput(path string)([]map[string]any,error){
+-	b,e:=readQualityFile(path,32<<20);if e!=nil{return nil,e}
+-	var doc struct { Proxies []map[string]any `yaml:"proxies"` }
+-	if e=yaml.Unmarshal(b,&doc);e!=nil{return nil,e}
+-	if len(doc.Proxies)==0{return nil,fmt.Errorf("local input has no proxies")}
+-	for _,p:=range doc.Proxies {p["sub_url"]="local:quality-input"}
+-	return doc.Proxies,nil
+-}
+-func qualityRequest(c *http.Client,target string,timeout time.Duration)(*http.Response,error){
+-	cc:=*c
+-	cc.Timeout=timeout
+-	cc.CheckRedirect=func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}
+-	req,e:=http.NewRequest(http.MethodGet,target,nil);if e!=nil{return nil,e}
+-	req.Header.Set("Accept-Encoding","identity")
+-	req.Header.Set("User-Agent","subs-check-quality/1.0")
+-	req.Close=true
+-	return cc.Do(req)
+-}
+-func quality204(c *http.Client,target string)error{
+-	r,e:=qualityRequest(c,target,c.Timeout);if e!=nil{return e};defer r.Body.Close()
+-	if r.StatusCode!=http.StatusNoContent{return fmt.Errorf("unexpected HTTP status: %d",r.StatusCode)}
+-	b,e:=io.ReadAll(io.LimitReader(r.Body,1))
+-	if e!=nil||len(b)!=0{return fmt.Errorf("unexpected 204 body")}
+-	return nil
+-}
+-func qualityContent(c *http.Client,t qualityTarget,timeout time.Duration)error{
+-	r,e:=qualityRequest(c,t.URL,timeout);if e!=nil{return e};defer r.Body.Close()
+-	if r.StatusCode!=200 || (r.ContentLength>=0 && (r.ContentLength<t.MinBytes||r.ContentLength>2<<20)){return fmt.Errorf("unexpected content response")}
+-	b,e:=io.ReadAll(io.LimitReader(r.Body,(2<<20)+1))
+-	if e!=nil||int64(len(b))<t.MinBytes||len(b)>2<<20||(r.ContentLength>=0&&int64(len(b))!=r.ContentLength){return fmt.Errorf("incomplete content")}
+-	if t.Marker!=""&&!bytes.Contains(b,[]byte(t.Marker)){return fmt.Errorf("content marker mismatch")}
+-	if t.SHA256!="" {sum:=sha256.Sum256(b);if !strings.EqualFold(hex.EncodeToString(sum[:]),t.SHA256){return fmt.Errorf("content hash mismatch")}}
+-	return nil
+-}
+-func qualitySpeed(c *http.Client,target string,size int64,timeout time.Duration)(float64,error){
+-	start:=time.Now()
+-	r,e:=qualityRequest(c,target,timeout);if e!=nil{return 0,e};defer r.Body.Close()
+-	if r.StatusCode!=200||(r.ContentLength>=0&&r.ContentLength!=size){return 0,fmt.Errorf("unexpected speed response")}
+-	n,e:=io.Copy(io.Discard,io.LimitReader(r.Body,size+1))
+-	if e!=nil||n!=size{return 0,fmt.Errorf("incomplete speed payload")}
+-	return float64(n)*8/time.Since(start).Seconds()/1e6,nil
+-}
+-func qualityWithClient(r *Result,f func(*http.Client)error)error{
+-	c:=CreateClient(r.Proxy);if c==nil{return fmt.Errorf("invalid configuration")}
+-	defer c.Close()
+-	return f(c.Client)
+-}
+-func (a *sourceAudit) recordQuality(id string,o qualityOutcome){
+-	a.mu.Lock();a.qualityResults[id]=o;a.mu.Unlock()
+-}
+-// Content and stability execute in the larger media pool, not in the
+-// bandwidth-limited speed pool. Each attempt creates a fresh adapter.
+-func (a *sourceAudit) prepareQuality(r *Result)bool{
+-	q:=a.quality
+-	o:=qualityOutcome{stage:"content_failed"}
+-	id:=proxyutils.ConfigID(r.Proxy)
+-	defer func(){a.recordQuality(id,o)}()
+-	timeout:=time.Duration(q.TimeoutSeconds)*time.Second
+-	for _,t:=range q.Targets{
+-		if e:=qualityWithClient(r,func(c *http.Client)error{return qualityContent(c,t,timeout)});e!=nil{labProgress.contentDone.Add(1);return false}
+-		o.content++
+-	}
+-	labProgress.contentDone.Add(1);labProgress.contentPass.Add(1)
+-	o.stage="stability_failed"
+-	for i:=0;i<q.RepeatCount;i++{
+-		if e:=qualityWithClient(r,func(c *http.Client)error{return quality204(c,config.GlobalConfig.AliveTestUrl)});e!=nil{labProgress.stableDone.Add(1);return false}
+-		o.repeats++
+-	}
+-	labProgress.stableDone.Add(1);labProgress.stablePass.Add(1)
+-	o.stage="ready_speed"
+-	return true
+-}
+-func (a *sourceAudit) checkQuality(r *Result){
+-	q:=a.quality;id:=proxyutils.ConfigID(r.Proxy)
+-	a.mu.Lock();o,ok:=a.qualityResults[id];a.mu.Unlock()
+-	if !ok||o.stage!="ready_speed"{return}
+-	defer func(){a.recordQuality(id,o)}()
+-	timeout:=time.Duration(q.TimeoutSeconds)*time.Second
+-	o.stage="speed_small_failed"
+-	e:=qualityWithClient(r,func(c *http.Client)error{v,e:=qualitySpeed(c,q.SmallURL,1<<20,timeout);o.small=v;return e})
+-	labProgress.smallDone.Add(1)
+-	if e!=nil{return}
+-	if o.small<q.SmallMinMbps{o.stage="slow_small";return}
+-	labProgress.smallPass.Add(1)
+-	o.stage="speed_large_failed"
+-	e=qualityWithClient(r,func(c *http.Client)error{v,e:=qualitySpeed(c,q.LargeURL,5<<20,timeout);o.large=v;return e})
+-	labProgress.largeDone.Add(1)
+-	if e!=nil{return}
+-	r.SpeedMeasured=true
+-	r.Speed=int(math.Round(o.large*1e6/8/1024))
+-	o.stage="slow"
+-	if o.large<q.MinMbps{return}
+-	o.stage="passed";r.QualityPassed=true;labProgress.largePass.Add(1)
+-}
+-
+-func publicEgress(raw string)bool{ip,e:=netip.ParseAddr(raw);return e==nil&&ip.IsGlobalUnicast()&&!ip.IsPrivate()&&!ip.IsLoopback()&&!ip.IsLinkLocalUnicast()}
+-func (a *sourceAudit) writeQuality(results []Result,roundOK bool)error{
+-	ids:=make([]string,0,len(a.qualityResults))
+-	for id:=range a.qualityResults{ids=append(ids,id)}
+-	sort.Strings(ids)
+-	byID:=map[string]Result{}
+-	for _,r:=range results{byID[proxyutils.ConfigID(r.Proxy)]=r}
+-	alive:=0;for _,n:=range a.nodes{if n.alive{alive++}}
+-	complete:=roundOK&&len(ids)==alive
+-	stages:=map[string]int{}
+-	sourceCounts:=map[string]int{}
+-	sourceUnique:=map[string]int{}
+-	sourceAlive:=map[string]int{}
+-	sourceChecked:=map[string]int{}
+-	for _,n:=range a.nodes{for sid:=range n.sources{sourceUnique[sid]++;if n.checked{sourceChecked[sid]++};if n.alive{sourceAlive[sid]++}}}
+-	exclusive:=map[string]int{}
+-	good:=make([]map[string]any,0)
+-	preferred:=make([]int,0)
+-	profileNodes:=map[string][]map[string]any{}
+-	for _,p:=range a.quality.Profiles{profileNodes[p.Name]=make([]map[string]any,0)}
+-	nameCounts:=map[string]int{}
+-	usedNames:=map[string]bool{}
+-	histogram:=make([]int,6)
+-	topSources:=make([]map[string]any,0)
+-	f:=func(x float64)string{if x<=0{return ""};return strconv.FormatFloat(x,'f',3,64)}
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"quality.csv"),[]string{"config_id","stage","content_passed","repeat_204_passed","small_mbps","large_mbps","quality_passed","country","egress_ip"},func(write func([]string)error)error{
+-		for _,id:=range ids{
+-			o:=a.qualityResults[id];r,ok:=byID[id];stages[o.stage]++
+-			n:=a.nodes[id]
+-			if n==nil||!n.alive||!ok||o.stage=="ready_speed"{complete=false}
+-			if o.large>0 {idx:=0;for _,v:=range []float64{5,10,20,50,100}{if o.large>=v{idx++}};histogram[idx]++}
+-			if o.stage=="passed"&&ok&&n!=nil&&n.alive{
+-				p:=make(map[string]any,len(r.Proxy))
+-				for k,v:=range r.Proxy{if k!="sub_url"&&k!="sub_tag"{p[k]=v}}
+-				p["name"]=renderLabName(a.quality.NameTemplate,r,id,o.large,nameCounts,usedNames)
+-				if containsString(a.quality.PreferredCountries,strings.ToUpper(r.Country)) && publicEgress(r.IP) {preferred=append(preferred,len(good))}
+-				good=append(good,p)
+-				for _,profile:=range a.quality.Profiles{
+-					if profile.matches(r,o.large){profileNodes[profile.Name]=append(profileNodes[profile.Name],p)}
+-				}
+-				for s:=range n.sources{sourceCounts[s]++;if len(n.sources)==1{exclusive[s]++}}
+-			}
+-			if err:=write([]string{id,o.stage,strconv.Itoa(o.content),strconv.Itoa(o.repeats),f(o.small),f(o.large),strconv.FormatBool(o.stage=="passed"),r.Country,r.IP});err!=nil{return err}
+-		}
+-		return nil
+-	});err!=nil{return err}
+-	sids:=make([]string,0,len(a.sources));for s:=range a.sources{sids=append(sids,s)};sort.Strings(sids)
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"quality-sources.csv"),[]string{"source_id","quality_passed","exclusive_quality","unique","checked","alive"},func(write func([]string)error)error{
+-		for _,s:=range sids{if err:=write([]string{s,strconv.Itoa(sourceCounts[s]),strconv.Itoa(exclusive[s]),strconv.Itoa(sourceUnique[s]),strconv.Itoa(sourceChecked[s]),strconv.Itoa(sourceAlive[s])});err!=nil{return err}
+-			if sourceCounts[s]>0{topSources=append(topSources,map[string]any{"source":a.sources[s].url,"passed":sourceCounts[s],"exclusive":exclusive[s],"unique":sourceUnique[s],"checked":sourceChecked[s],"alive":sourceAlive[s]})}
+-		};return nil
+-	});err!=nil{return err}
+-	sort.Slice(topSources,func(i,j int)bool{return topSources[i]["passed"].(int)>topSources[j]["passed"].(int)})
+-	if len(topSources)>20{topSources=topSources[:20]}
+-	profileCounts:=map[string]int{"global":len(good),"preferred":len(preferred)}
+-	if complete {
+-		data,e:=yaml.Marshal(map[string]any{"proxies":good});if e!=nil{return e}
+-		if e=os.WriteFile(filepath.Join(a.dir,"quality.yaml"),data,0600);e!=nil{return e}
+-		manifest,e:=yaml.Marshal(map[string]any{"version":1,"checked-at":time.Now().UTC(),"proxies":good,"preferred":preferred});if e!=nil{return e}
+-		if e=os.WriteFile(filepath.Join(a.dir,"quality-publication.yaml"),manifest,0600);e!=nil{return e}
+-		dir:=filepath.Join(a.dir,"profiles");if e=os.MkdirAll(dir,0700);e!=nil{return e}
+-		for name,nodes:=range profileNodes{profileCounts[name]=len(nodes);b,e:=yaml.Marshal(map[string]any{"proxies":nodes});if e!=nil{return e};if e=os.WriteFile(filepath.Join(dir,name+".yaml"),b,0600);e!=nil{return e}}
+-	}
+-	b,e:=json.MarshalIndent(map[string]any{"complete":complete,"alive":alive,"quality_tested":len(ids),"quality_passed":len(good),"min_mbps":a.quality.MinMbps,"stages":stages,"speed_histogram":histogram,"top_sources":topSources,"profiles":profileCounts,"progress":LabProgress()},"","  ");if e!=nil{return e}
+-	return os.WriteFile(filepath.Join(a.dir,"quality-status.json"),b,0600)
+-}
++package check
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"math"
++	"net/http"
++	"net/netip"
++	"net/url"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++	proxyutils "github.com/beck-8/subs-check/proxy"
++	"gopkg.in/yaml.v3"
++)
++
++type qualityTarget struct {
++	URL string `json:"url"`
++	Marker string `json:"marker"`
++	SHA256 string `json:"sha256"`
++	MinBytes int64 `json:"min_bytes"`
++}
++type qualitySettings struct {
++	Targets []qualityTarget `json:"targets"`
++	SmallURL string `json:"small_url"`
++	LargeURL string `json:"large_url"`
++	MinMbps float64 `json:"min_mbps"`
++	TimeoutSeconds int `json:"timeout_seconds"`
++	SmallMinMbps float64 `json:"small_min_mbps"`
++	RepeatCount int `json:"repeat_count"`
++	NameTemplate string `json:"name_template"`
++	PreferredCountries []string `json:"preferred_countries"`
++	Profiles []labProfile `json:"profiles"`
++}
++type qualityOutcome struct {
++	stage string
++	content, repeats int
++	small, large float64
++	ttfbMS int64
++	bodyMbps float64
++	targets []qualityTargetResult
++	failure string
++}
++func validQualityURL(raw string) bool {
++	u,err:=url.Parse(raw)
++	return err==nil && u.Scheme=="https" && u.Hostname()!="" && u.User==nil && u.Fragment==""
++}
++func loadQualitySettings(path string) (*qualitySettings,error) {
++	if path==""{return nil,nil}
++	data,err:=readQualityFile(path,1<<20)
++	if err!=nil{return nil,err}
++	var q qualitySettings
++	if err=json.Unmarshal(bytes.TrimPrefix(data,[]byte{0xef,0xbb,0xbf}),&q);err!=nil{return nil,err}
++	return validateQuality(&q)
++}
++func validateQuality(q *qualitySettings)(*qualitySettings,error){
++	if q.RepeatCount==0 {q.RepeatCount=2}
++	if q.NameTemplate=="" {q.NameTemplate="{flag}{country}_{index}"}
++	if q.PreferredCountries==nil {q.PreferredCountries=[]string{"EE","FI","LV","LT","SE","NL","CZ","BE"}}
++	if q.RepeatCount<1||q.RepeatCount>5||q.SmallMinMbps<0||q.SmallMinMbps>q.MinMbps||len(q.NameTemplate)>160||!validNameTemplate(q.NameTemplate)||!validCountries(q.PreferredCountries)||!validProfiles(q.Profiles){return nil,fmt.Errorf("invalid naming, profile or repeat settings")}
++	if len(q.Targets)<1 || len(q.Targets)>5 || q.TimeoutSeconds<3 || q.TimeoutSeconds>30 || q.MinMbps<=0 || q.MinMbps>1000 || !validQualityURL(q.SmallURL) || !validQualityURL(q.LargeURL) || q.SmallURL==q.LargeURL {
++		return nil,fmt.Errorf("invalid quality settings")
++	}
++	hosts:=map[string]bool{}
++	for _,t:=range q.Targets {
++		if !validQualityURL(t.URL) || (t.Marker=="" && t.SHA256=="") || t.MinBytes<1 || t.MinBytes>2<<20 {return nil,fmt.Errorf("invalid quality target")}
++		if t.SHA256!="" {if _,e:=hex.DecodeString(t.SHA256);e!=nil||len(t.SHA256)!=64{return nil,fmt.Errorf("invalid SHA256")}}
++		u,_:=url.Parse(t.URL)
++		host:=strings.ToLower(u.Hostname())
++		if hosts[host]{return nil,fmt.Errorf("duplicate quality host")}
++		hosts[host]=true
++	}
++	return q,nil
++}
++func readQualityFile(path string, max int64)([]byte,error){
++	f,e:=os.Open(path);if e!=nil{return nil,e};defer f.Close()
++	b,e:=io.ReadAll(io.LimitReader(f,max+1));if e!=nil{return nil,e}
++	if int64(len(b))>max{return nil,fmt.Errorf("quality input too large")}
++	return b,nil
++}
++func loadQualityInput(path string)([]map[string]any,error){
++	b,e:=readQualityFile(path,32<<20);if e!=nil{return nil,e}
++	var doc struct { Proxies []map[string]any `yaml:"proxies"` }
++	if e=yaml.Unmarshal(b,&doc);e!=nil{return nil,e}
++	if len(doc.Proxies)==0{return nil,fmt.Errorf("local input has no proxies")}
++	for _,p:=range doc.Proxies {p["sub_url"]="local:quality-input"}
++	return doc.Proxies,nil
++}
++func qualityRequest(c *http.Client,target string,timeout time.Duration)(*http.Response,error){
++	cc:=*c
++	cc.Timeout=timeout
++	cc.CheckRedirect=func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}
++	req,e:=http.NewRequest(http.MethodGet,target,nil);if e!=nil{return nil,e}
++	req.Header.Set("Accept-Encoding","identity")
++	req.Header.Set("User-Agent","subs-check-quality/1.0")
++	req.Close=true
++	return cc.Do(req)
++}
++func quality204(c *http.Client,target string)error{
++	r,e:=qualityRequest(c,target,c.Timeout);if e!=nil{return e};defer r.Body.Close()
++	if r.StatusCode!=http.StatusNoContent{return fmt.Errorf("unexpected HTTP status: %d",r.StatusCode)}
++	b,e:=io.ReadAll(io.LimitReader(r.Body,1))
++	if e!=nil||len(b)!=0{return fmt.Errorf("unexpected 204 body")}
++	return nil
++}
++func qualityContent(c *http.Client,t qualityTarget,timeout time.Duration)error{
++	r,e:=qualityRequest(c,t.URL,timeout);if e!=nil{return e};defer r.Body.Close()
++	if r.StatusCode!=200 || (r.ContentLength>=0 && (r.ContentLength<t.MinBytes||r.ContentLength>2<<20)){return fmt.Errorf("unexpected content response")}
++	b,e:=io.ReadAll(io.LimitReader(r.Body,(2<<20)+1))
++	if e!=nil||int64(len(b))<t.MinBytes||len(b)>2<<20||(r.ContentLength>=0&&int64(len(b))!=r.ContentLength){return fmt.Errorf("incomplete content")}
++	if t.Marker!=""&&!bytes.Contains(b,[]byte(t.Marker)){return fmt.Errorf("content marker mismatch")}
++	if t.SHA256!="" {sum:=sha256.Sum256(b);if !strings.EqualFold(hex.EncodeToString(sum[:]),t.SHA256){return fmt.Errorf("content hash mismatch")}}
++	return nil
++}
++func qualitySpeed(c *http.Client,target string,size int64,timeout time.Duration)(float64,error){
++	start:=time.Now()
++	r,e:=qualityRequest(c,target,timeout);if e!=nil{return 0,e};defer r.Body.Close()
++	if r.StatusCode!=200||(r.ContentLength>=0&&r.ContentLength!=size){return 0,fmt.Errorf("unexpected speed response")}
++	n,e:=io.Copy(io.Discard,io.LimitReader(r.Body,size+1))
++	if e!=nil||n!=size{return 0,fmt.Errorf("incomplete speed payload")}
++	return float64(n)*8/time.Since(start).Seconds()/1e6,nil
++}
++func qualityWithClient(r *Result,f func(*http.Client)error)error{
++	c:=CreateClient(r.Proxy);if c==nil{return fmt.Errorf("invalid configuration")}
++	defer c.Close()
++	return f(c.Client)
++}
++func (a *sourceAudit) recordQuality(id string,o qualityOutcome){
++	a.mu.Lock();a.qualityResults[id]=o
++	if a.store!=nil{if e:=a.store.quality(id,o);e!=nil&&a.storeErr==nil{a.storeErr=e}}
++	a.mu.Unlock()
++}
++// Content and stability execute in the larger media pool, not in the
++// bandwidth-limited speed pool. Each attempt creates a fresh adapter.
++func (a *sourceAudit) prepareQuality(r *Result)bool{
++	q:=a.quality
++	o:=qualityOutcome{stage:"content_failed"}
++	id:=proxyutils.ConfigID(r.Proxy)
++	defer func(){a.recordQuality(id,o)}()
++	timeout:=time.Duration(q.TimeoutSeconds)*time.Second
++	for _,t:=range q.Targets{
++		start:=time.Now()
++		e:=qualityWithClient(r,func(c *http.Client)error{return qualityContent(c,t,timeout)})
++		result:=qualityTargetResult{URL:t.URL,OK:e==nil,MS:time.Since(start).Milliseconds()}
++		if e!=nil{result.Reason=qualityError(e);o.failure=result.Reason}
++		o.targets=append(o.targets,result)
++		if e!=nil{labProgress.contentDone.Add(1);return false}
++		o.content++
++	}
++	labProgress.contentDone.Add(1);labProgress.contentPass.Add(1)
++	o.stage="stability_failed"
++	for i:=0;i<q.RepeatCount;i++{
++		if e:=qualityWithClient(r,func(c *http.Client)error{return quality204(c,config.GlobalConfig.AliveTestUrl)});e!=nil{o.failure=qualityError(e);labProgress.stableDone.Add(1);return false}
++		o.repeats++
++	}
++	labProgress.stableDone.Add(1);labProgress.stablePass.Add(1)
++	o.stage="ready_speed"
++	return true
++}
++func (a *sourceAudit) checkQuality(r *Result){
++	q:=a.quality;id:=proxyutils.ConfigID(r.Proxy)
++	a.mu.Lock();o,ok:=a.qualityResults[id];a.mu.Unlock()
++	if !ok||o.stage!="ready_speed"{return}
++	defer func(){a.recordQuality(id,o)}()
++	timeout:=time.Duration(q.TimeoutSeconds)*time.Second
++	o.stage="speed_small_failed"
++	e:=qualityWithClient(r,func(c *http.Client)error{v,e:=qualitySpeed(c,q.SmallURL,1<<20,timeout);o.small=v;return e})
++	labProgress.smallDone.Add(1)
++	if e!=nil{o.failure=qualityError(e);return}
++	if o.small<q.SmallMinMbps{o.stage="slow_small";return}
++	labProgress.smallPass.Add(1)
++	o.stage="speed_large_failed"
++	e=qualityWithClient(r,func(c *http.Client)error{m,e:=qualitySpeedDetailed(c,q.LargeURL,5<<20,timeout);o.large=m.TotalMbps;o.ttfbMS=m.HeaderMS;o.bodyMbps=m.BodyMbps;if e!=nil{o.failure=qualityError(e)};return e})
++	labProgress.largeDone.Add(1)
++	if e!=nil{return}
++	r.SpeedMeasured=true
++	r.Speed=int(math.Round(o.large*1e6/8/1024))
++	o.stage="slow"
++	if o.large<q.MinMbps{return}
++	o.stage="passed";r.QualityPassed=true;labProgress.largePass.Add(1)
++}
++
++func publicEgress(raw string)bool{ip,e:=netip.ParseAddr(raw);return e==nil&&ip.IsGlobalUnicast()&&!ip.IsPrivate()&&!ip.IsLoopback()&&!ip.IsLinkLocalUnicast()}
++func (a *sourceAudit) writeQuality(results []Result,roundOK bool)error{
++	ids:=make([]string,0,len(a.qualityResults))
++	for id:=range a.qualityResults{ids=append(ids,id)}
++	sort.Strings(ids)
++	byID:=map[string]Result{}
++	for _,r:=range results{byID[proxyutils.ConfigID(r.Proxy)]=r}
++	alive:=0;for _,n:=range a.nodes{if n.alive{alive++}}
++	complete:=roundOK&&len(ids)==alive
++	stages:=map[string]int{}
++	sourceCounts:=map[string]int{}
++	sourceUnique:=map[string]int{}
++	sourceAlive:=map[string]int{}
++	sourceChecked:=map[string]int{}
++	for _,n:=range a.nodes{for sid:=range n.sources{sourceUnique[sid]++;if n.checked{sourceChecked[sid]++};if n.alive{sourceAlive[sid]++}}}
++	exclusive:=map[string]int{}
++	good:=make([]map[string]any,0)
++	preferred:=make([]int,0)
++	profileNodes:=map[string][]map[string]any{}
++	for _,p:=range a.quality.Profiles{profileNodes[p.Name]=make([]map[string]any,0)}
++	nameCounts:=map[string]int{}
++	usedNames:=map[string]bool{}
++	histogram:=make([]int,6)
++	countries:=map[string]int{}
++	egress:=map[string]int{}
++	entrances:=map[string]int{}
++	targetStats:=map[string]*[2]int{}
++	qualityReasons:=map[string]int{}
++	topSources:=make([]map[string]any,0)
++	f:=func(x float64)string{if x<=0{return ""};return strconv.FormatFloat(x,'f',3,64)}
++	if err:=writeAuditCSV(filepath.Join(a.dir,"quality.csv"),[]string{"config_id","stage","content_passed","repeat_204_passed","small_mbps","large_mbps","quality_passed","country","egress_ip","response_header_ms","body_mbps","failure_detail","target_results"},func(write func([]string)error)error{
++		for _,id:=range ids{
++			o:=a.qualityResults[id];r,ok:=byID[id];stages[o.stage]++
++			n:=a.nodes[id]
++			for _,t:=range o.targets{v:=targetStats[t.URL];if v==nil{v=&[2]int{};targetStats[t.URL]=v};v[0]++;if t.OK{v[1]++}}
++			if o.failure!=""{qualityReasons[o.failure]++}
++			if n==nil||!n.alive||!ok||o.stage=="ready_speed"{complete=false}
++			if o.large>0 {idx:=0;for _,v:=range []float64{5,10,20,50,100}{if o.large>=v{idx++}};histogram[idx]++}
++			if o.stage=="passed"&&ok&&n!=nil&&n.alive{
++				p:=make(map[string]any,len(r.Proxy))
++				for k,v:=range r.Proxy{if k!="sub_url"&&k!="sub_tag"{p[k]=v}}
++				p["name"]=renderLabName(a.quality.NameTemplate,r,id,o.large,nameCounts,usedNames)
++				if containsString(a.quality.PreferredCountries,strings.ToUpper(r.Country)) && publicEgress(r.IP) {preferred=append(preferred,len(good))}
++				good=append(good,p)
++				country:=strings.ToUpper(r.Country);if country==""{country="unknown"};countries[country]++
++				if publicEgress(r.IP){egress[r.IP]++};entrances[n.server]++
++				for _,profile:=range a.quality.Profiles{
++					if profile.matches(r,o.large){profileNodes[profile.Name]=append(profileNodes[profile.Name],p)}
++				}
++				for s:=range n.sources{sourceCounts[s]++;if len(n.sources)==1{exclusive[s]++}}
++			}
++			details,_:=json.Marshal(o.targets)
++			if err:=write([]string{id,o.stage,strconv.Itoa(o.content),strconv.Itoa(o.repeats),f(o.small),f(o.large),strconv.FormatBool(o.stage=="passed"),r.Country,r.IP,strconv.FormatInt(o.ttfbMS,10),f(o.bodyMbps),o.failure,string(details)});err!=nil{return err}
++		}
++		return nil
++	});err!=nil{return err}
++	sids:=make([]string,0,len(a.sources));for s:=range a.sources{sids=append(sids,s)};sort.Strings(sids)
++	if err:=writeAuditCSV(filepath.Join(a.dir,"quality-sources.csv"),[]string{"source_id","quality_passed","exclusive_quality","unique","checked","alive"},func(write func([]string)error)error{
++		for _,s:=range sids{if err:=write([]string{s,strconv.Itoa(sourceCounts[s]),strconv.Itoa(exclusive[s]),strconv.Itoa(sourceUnique[s]),strconv.Itoa(sourceChecked[s]),strconv.Itoa(sourceAlive[s])});err!=nil{return err}
++			if sourceCounts[s]>0{topSources=append(topSources,map[string]any{"source":a.sources[s].url,"passed":sourceCounts[s],"exclusive":exclusive[s],"unique":sourceUnique[s],"checked":sourceChecked[s],"alive":sourceAlive[s]})}
++		};return nil
++	});err!=nil{return err}
++	sort.Slice(topSources,func(i,j int)bool{return topSources[i]["passed"].(int)>topSources[j]["passed"].(int)})
++	if len(topSources)>20{topSources=topSources[:20]}
++	profileCounts:=map[string]int{"global":len(good),"preferred":len(preferred)}
++	if complete {
++		data,e:=yaml.Marshal(map[string]any{"proxies":good});if e!=nil{return e}
++		if e=os.WriteFile(filepath.Join(a.dir,"quality.yaml"),data,0600);e!=nil{return e}
++		manifest,e:=yaml.Marshal(map[string]any{"version":1,"checked-at":time.Now().UTC(),"proxies":good,"preferred":preferred});if e!=nil{return e}
++		if e=os.WriteFile(filepath.Join(a.dir,"quality-publication.yaml"),manifest,0600);e!=nil{return e}
++		dir:=filepath.Join(a.dir,"profiles");if e=os.MkdirAll(dir,0700);e!=nil{return e}
++		for name,nodes:=range profileNodes{profileCounts[name]=len(nodes);b,e:=yaml.Marshal(map[string]any{"proxies":nodes});if e!=nil{return e};if e=os.WriteFile(filepath.Join(dir,name+".yaml"),b,0600);e!=nil{return e}}
++	}
++	b,e:=json.MarshalIndent(map[string]any{"complete":complete,"alive":alive,"quality_tested":len(ids),"quality_passed":len(good),"min_mbps":a.quality.MinMbps,"stages":stages,"speed_histogram":histogram,"top_sources":topSources,"profiles":profileCounts,"progress":LabProgress(),"countries":countries,"egress_count":len(egress),"entrance_count":len(entrances),"egress_groups":egress,"target_stats":targetStats,"failure_details":qualityReasons},"","  ");if e!=nil{return e}
++	return os.WriteFile(filepath.Join(a.dir,"quality-status.json"),b,0600)
++}
+diff --git a/check/lab_control.go b/check/lab_control.go
+--- a/check/lab_control.go
++++ b/check/lab_control.go
+@@ -1,117 +1,205 @@
+-package check
+-
+-import (
+-	"bytes"
+-	"encoding/json"
+-	"fmt"
+-	"net/netip"
+-	"net/url"
+-	"os"
+-	"regexp"
+-	"strconv"
+-	"strings"
+-	"sync/atomic"
+-	"time"
+-
+-	"github.com/beck-8/subs-check/config"
+-)
+-
+-type LabControl struct{
+-	Sources *[]string `json:"sources"`
+-	InputMode string `json:"input_mode"`
+-	AliveWorkers int `json:"alive_workers"`
+-	FetchWorkers int `json:"fetch_workers"`
+-	ContentWorkers int `json:"content_workers"`
+-	SpeedWorkers int `json:"speed_workers"`
+-	Quality *qualitySettings `json:"quality"`
+-	PublishURL string `json:"publish_url"`
+-	PublishUser string `json:"publish_user"`
+-}
+-type labProfile struct{
+-	Name string `json:"name"`
+-	Countries []string `json:"countries"`
+-	Protocols []string `json:"protocols"`
+-	MinMbps float64 `json:"min_mbps"`
+-	MaxLatencyMS int64 `json:"max_latency_ms"`
+-}
+-func containsString(values []string,v string)bool{for _,x:=range values{if x==v{return true}};return false}
+-func validCountries(v []string)bool{for _,s:=range v{if len(s)!=2||s[0]<'A'||s[0]>'Z'||s[1]<'A'||s[1]>'Z'{return false}};return true}
+-var profileName=regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
+-func validProfiles(ps []labProfile)bool{
+-	if len(ps)>32{return false};seen:=map[string]bool{"global":true,"preferred":true}
+-	for _,p:=range ps{if !profileName.MatchString(p.Name)||seen[p.Name]||!validCountries(p.Countries)||p.MinMbps<0||p.MinMbps>1000||p.MaxLatencyMS<0||p.MaxLatencyMS>120000{return false};seen[p.Name]=true}
+-	return true
+-}
+-func (p labProfile)matches(r Result,speed float64)bool{
+-	return (len(p.Countries)==0||containsString(p.Countries,strings.ToUpper(r.Country)))&&
+-		(len(p.Protocols)==0||containsString(p.Protocols,auditField(r.Proxy["type"])))&&speed>=p.MinMbps&&
+-		(p.MaxLatencyMS==0||r.Latency.Milliseconds()<=p.MaxLatencyMS)
+-}
+-var nameToken=regexp.MustCompile(`\{[a-z_]+\}`)
+-func validNameTemplate(s string)bool{
+-	for _,m:=range nameToken.FindAllString(s,-1){if !containsString([]string{"{flag}","{country}","{index}","{protocol}","{speed}","{latency}","{id}"},m){return false}}
+-	return !strings.ContainsAny(nameToken.ReplaceAllString(s,""),"{}\r\n\x00")
+-}
+-func renderLabName(t string,r Result,id string,speed float64,counts map[string]int,used map[string]bool)string{
+-	country:=strings.ToUpper(r.Country);flag:="❓"
+-	if validCountries([]string{country}){flag=string([]rune{rune(country[0])-'A'+0x1f1e6,rune(country[1])-'A'+0x1f1e6})}else{country="Other"}
+-	counts[country]++
+-	short:=id;if len(short)>12{short=short[:12]}
+-	name:=strings.NewReplacer("{flag}",flag,"{country}",country,"{index}",strconv.Itoa(counts[country]),"{protocol}",auditField(r.Proxy["type"]),"{speed}",strconv.FormatFloat(speed,'f',1,64),"{latency}",strconv.FormatInt(r.Latency.Milliseconds(),10),"{id}",short).Replace(t)
+-	name=strings.TrimSpace(name);if name==""{name="node"}
+-	base:=name;for i:=2;used[name];i++{name=base+"_"+strconv.Itoa(i)};used[name]=true
+-	return name
+-}
+-func validLabSource(raw string)bool{
+-	u,e:=url.Parse(raw);if e!=nil||u.Scheme!="https"||u.Hostname()==""||u.User!=nil||len(raw)>4096{return false}
+-	h:=strings.ToLower(strings.TrimSuffix(u.Hostname(),"."))
+-	if h=="localhost"||strings.HasSuffix(h,".localhost")||strings.HasSuffix(h,".local"){return false}
+-	if ip,e:=netip.ParseAddr(h);e==nil{return ip.IsGlobalUnicast()&&!ip.IsPrivate()&&!ip.IsLoopback()&&!ip.IsLinkLocalUnicast()}
+-	return strings.Contains(h,".")
+-}
+-func ValidateLabControl(c *LabControl)error{
+-	if c.InputMode!=""&&c.InputMode!="local"&&c.InputMode!="subscriptions"{return fmt.Errorf("invalid input mode")}
+-	if c.AliveWorkers==0{c.AliveWorkers=32};if c.FetchWorkers==0{c.FetchWorkers=6};if c.ContentWorkers==0{c.ContentWorkers=16};if c.SpeedWorkers==0{c.SpeedWorkers=2}
+-	if c.AliveWorkers<1||c.AliveWorkers>128||c.FetchWorkers<1||c.FetchWorkers>16||c.ContentWorkers<1||c.ContentWorkers>32||c.SpeedWorkers<1||c.SpeedWorkers>8{return fmt.Errorf("invalid worker limits")}
+-	if c.Sources!=nil{
+-		if len(*c.Sources)>20000{return fmt.Errorf("too many sources")}
+-		seen:=map[string]bool{};out:=make([]string,0,len(*c.Sources))
+-		for i,raw:=range *c.Sources{raw=strings.TrimSpace(raw);if !validLabSource(raw){return fmt.Errorf("invalid public HTTPS source at row %d",i+1)};if !seen[raw]{out=append(out,raw);seen[raw]=true}}
+-		c.Sources=&out
+-	}
+-	if c.Quality!=nil{if _,e:=validateQuality(c.Quality);e!=nil{return e}}
+-	if c.PublishURL!=""{
+-		u,e:=url.Parse(c.PublishURL);if e!=nil||!validLabSource(c.PublishURL)||u.RawQuery!=""||u.Fragment!=""||!strings.HasSuffix(u.Path,"/aggregate/upload/"){return fmt.Errorf("publisher must be an HTTPS /aggregate/upload/ URL")}
+-	}
+-	if c.PublishUser==""{c.PublishUser="subscheck"};if strings.ContainsAny(c.PublishUser,":\r\n")||len(c.PublishUser)>128{return fmt.Errorf("invalid publisher username")}
+-	return nil
+-}
+-func ParseLabControl(data []byte)(*LabControl,error){
+-	var c LabControl
+-	if e:=json.Unmarshal(bytes.TrimPrefix(data,[]byte{0xef,0xbb,0xbf}),&c);e!=nil{return nil,e}
+-	if e:=ValidateLabControl(&c);e!=nil{return nil,e};return &c,nil
+-}
+-func ReadLabControl()(*LabControl,error){
+-	path:=os.Getenv("SUB_CHECK_CONTROL_FILE")
+-	if path!=""{
+-		data,e:=readQualityFile(path,8<<20)
+-		if e==nil{return ParseLabControl(data)};if !os.IsNotExist(e){return nil,e}
+-	}
+-	q,e:=loadQualitySettings(os.Getenv("SUB_CHECK_QUALITY_FILE"));if e!=nil{return nil,e}
+-	c:=&LabControl{Quality:q,AliveWorkers:min(config.GlobalConfig.Concurrent,128),FetchWorkers:min(config.GlobalConfig.SubUrlsConcurrent,16)}
+-	// Existing r10 manifest gets the new independent content pool.
+-	if config.GlobalConfig.SpeedConcurrent>0{c.SpeedWorkers=min(config.GlobalConfig.SpeedConcurrent,8)}
+-	if e=ValidateLabControl(c);e!=nil{return nil,e};return c,nil
+-}
+-type labCounters struct{
+-	started,parsed,unique,scheduled atomic.Uint64
+-	contentDone,contentPass,stableDone,stablePass,smallDone,smallPass,largeDone,largePass atomic.Uint64
+-}
+-var labProgress labCounters
+-func resetLabProgress(){
+-	for _,p:=range []*atomic.Uint64{&labProgress.parsed,&labProgress.unique,&labProgress.scheduled,&labProgress.contentDone,&labProgress.contentPass,&labProgress.stableDone,&labProgress.stablePass,&labProgress.smallDone,&labProgress.smallPass,&labProgress.largeDone,&labProgress.largePass}{p.Store(0)}
+-	labProgress.started.Store(uint64(time.Now().Unix()))
+-}
+-func LabProgress()map[string]uint64{
+-	return map[string]uint64{"started":labProgress.started.Load(),"parsed":labProgress.parsed.Load(),"unique":labProgress.unique.Load(),"scheduled":labProgress.scheduled.Load(),"alive_done":uint64(Progress.Load()),"alive_pass":uint64(Available.Load()),"content_done":labProgress.contentDone.Load(),"content_pass":labProgress.contentPass.Load(),"stable_done":labProgress.stableDone.Load(),"stable_pass":labProgress.stablePass.Load(),"small_done":labProgress.smallDone.Load(),"small_pass":labProgress.smallPass.Load(),"large_done":labProgress.largeDone.Load(),"large_pass":labProgress.largePass.Load()}
+-}
++package check
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"net/netip"
++	"net/url"
++	"os"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++)
++
++type LabControl struct{
++	Sources *[]string `json:"sources"`
++	InputMode string `json:"input_mode"`
++	AliveWorkers int `json:"alive_workers"`
++	FetchWorkers int `json:"fetch_workers"`
++	ContentWorkers int `json:"content_workers"`
++	SpeedWorkers int `json:"speed_workers"`
++	Quality *qualitySettings `json:"quality"`
++	PublishURL string `json:"publish_url"`
++	PublishUser string `json:"publish_user"`
++	NetworkID string `json:"network_id"`
++	Continuous bool `json:"continuous"`
++	IntervalMinutes int `json:"interval_minutes"`
++	FailureRetryMinutes int `json:"failure_retry_minutes"`
++	FailureMaxMinutes int `json:"failure_max_minutes"`
++	ForceFull bool `json:"force_full"`
++}
++type labProfile struct{
++	Name string `json:"name"`
++	Countries []string `json:"countries"`
++	Protocols []string `json:"protocols"`
++	MinMbps float64 `json:"min_mbps"`
++	MaxLatencyMS int64 `json:"max_latency_ms"`
++}
++func containsString(values []string,v string)bool{for _,x:=range values{if x==v{return true}};return false}
++func validCountries(v []string)bool{for _,s:=range v{if len(s)!=2||s[0]<'A'||s[0]>'Z'||s[1]<'A'||s[1]>'Z'{return false}};return true}
++var profileName=regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
++func validProfiles(ps []labProfile)bool{
++	if len(ps)>32{return false};seen:=map[string]bool{"global":true,"preferred":true}
++	for _,p:=range ps{if !profileName.MatchString(p.Name)||seen[p.Name]||!validCountries(p.Countries)||p.MinMbps<0||p.MinMbps>1000||p.MaxLatencyMS<0||p.MaxLatencyMS>120000{return false};seen[p.Name]=true}
++	return true
++}
++func (p labProfile)matches(r Result,speed float64)bool{
++	return (len(p.Countries)==0||containsString(p.Countries,strings.ToUpper(r.Country)))&&
++		(len(p.Protocols)==0||containsString(p.Protocols,auditField(r.Proxy["type"])))&&speed>=p.MinMbps&&
++		(p.MaxLatencyMS==0||r.Latency.Milliseconds()<=p.MaxLatencyMS)
++}
++var nameToken=regexp.MustCompile(`\{[a-z_]+\}`)
++func validNameTemplate(s string)bool{
++	for _,m:=range nameToken.FindAllString(s,-1){if !containsString([]string{"{flag}","{country}","{index}","{protocol}","{speed}","{latency}","{id}"},m){return false}}
++	return !strings.ContainsAny(nameToken.ReplaceAllString(s,""),"{}\r\n\x00")
++}
++func renderLabName(t string,r Result,id string,speed float64,counts map[string]int,used map[string]bool)string{
++	country:=strings.ToUpper(r.Country);flag:="❓"
++	if validCountries([]string{country}){flag=string([]rune{rune(country[0])-'A'+0x1f1e6,rune(country[1])-'A'+0x1f1e6})}else{country="Other"}
++	counts[country]++
++	short:=id;if len(short)>12{short=short[:12]}
++	name:=strings.NewReplacer("{flag}",flag,"{country}",country,"{index}",strconv.Itoa(counts[country]),"{protocol}",auditField(r.Proxy["type"]),"{speed}",strconv.FormatFloat(speed,'f',1,64),"{latency}",strconv.FormatInt(r.Latency.Milliseconds(),10),"{id}",short).Replace(t)
++	name=strings.TrimSpace(name);if name==""{name="node"}
++	base:=name;for i:=2;used[name];i++{name=base+"_"+strconv.Itoa(i)};used[name]=true
++	return name
++}
++func validLabSource(raw string)bool{
++	u,e:=url.Parse(raw);if e!=nil||u.Scheme!="https"||u.Hostname()==""||u.User!=nil||len(raw)>4096{return false}
++	h:=strings.ToLower(strings.TrimSuffix(u.Hostname(),"."))
++	if h=="localhost"||strings.HasSuffix(h,".localhost")||strings.HasSuffix(h,".local"){return false}
++	if ip,e:=netip.ParseAddr(h);e==nil{return ip.IsGlobalUnicast()&&!ip.IsPrivate()&&!ip.IsLoopback()&&!ip.IsLinkLocalUnicast()}
++	return strings.Contains(h,".")
++}
++func ValidateLabControl(c *LabControl)error{
++	if c.NetworkID==""{c.NetworkID="home"}
++	if !regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}package check
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"net/netip"
++	"net/url"
++	"os"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++)
++
++type LabControl struct{
++	Sources *[]string `json:"sources"`
++	InputMode string `json:"input_mode"`
++	AliveWorkers int `json:"alive_workers"`
++	FetchWorkers int `json:"fetch_workers"`
++	ContentWorkers int `json:"content_workers"`
++	SpeedWorkers int `json:"speed_workers"`
++	Quality *qualitySettings `json:"quality"`
++	PublishURL string `json:"publish_url"`
++	PublishUser string `json:"publish_user"`
++	NetworkID string `json:"network_id"`
++	Continuous bool `json:"continuous"`
++	IntervalMinutes int `json:"interval_minutes"`
++	FailureRetryMinutes int `json:"failure_retry_minutes"`
++	FailureMaxMinutes int `json:"failure_max_minutes"`
++	ForceFull bool `json:"force_full"`
++}
++type labProfile struct{
++	Name string `json:"name"`
++	Countries []string `json:"countries"`
++	Protocols []string `json:"protocols"`
++	MinMbps float64 `json:"min_mbps"`
++	MaxLatencyMS int64 `json:"max_latency_ms"`
++}
++func containsString(values []string,v string)bool{for _,x:=range values{if x==v{return true}};return false}
++func validCountries(v []string)bool{for _,s:=range v{if len(s)!=2||s[0]<'A'||s[0]>'Z'||s[1]<'A'||s[1]>'Z'{return false}};return true}
++var profileName=regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
++func validProfiles(ps []labProfile)bool{
++	if len(ps)>32{return false};seen:=map[string]bool{"global":true,"preferred":true}
++	for _,p:=range ps{if !profileName.MatchString(p.Name)||seen[p.Name]||!validCountries(p.Countries)||p.MinMbps<0||p.MinMbps>1000||p.MaxLatencyMS<0||p.MaxLatencyMS>120000{return false};seen[p.Name]=true}
++	return true
++}
++func (p labProfile)matches(r Result,speed float64)bool{
++	return (len(p.Countries)==0||containsString(p.Countries,strings.ToUpper(r.Country)))&&
++		(len(p.Protocols)==0||containsString(p.Protocols,auditField(r.Proxy["type"])))&&speed>=p.MinMbps&&
++		(p.MaxLatencyMS==0||r.Latency.Milliseconds()<=p.MaxLatencyMS)
++}
++var nameToken=regexp.MustCompile(`\{[a-z_]+\}`)
++func validNameTemplate(s string)bool{
++	for _,m:=range nameToken.FindAllString(s,-1){if !containsString([]string{"{flag}","{country}","{index}","{protocol}","{speed}","{latency}","{id}"},m){return false}}
++	return !strings.ContainsAny(nameToken.ReplaceAllString(s,""),"{}\r\n\x00")
++}
++func renderLabName(t string,r Result,id string,speed float64,counts map[string]int,used map[string]bool)string{
++	country:=strings.ToUpper(r.Country);flag:="❓"
++	if validCountries([]string{country}){flag=string([]rune{rune(country[0])-'A'+0x1f1e6,rune(country[1])-'A'+0x1f1e6})}else{country="Other"}
++	counts[country]++
++	short:=id;if len(short)>12{short=short[:12]}
++	name:=strings.NewReplacer("{flag}",flag,"{country}",country,"{index}",strconv.Itoa(counts[country]),"{protocol}",auditField(r.Proxy["type"]),"{speed}",strconv.FormatFloat(speed,'f',1,64),"{latency}",strconv.FormatInt(r.Latency.Milliseconds(),10),"{id}",short).Replace(t)
++	name=strings.TrimSpace(name);if name==""{name="node"}
++	base:=name;for i:=2;used[name];i++{name=base+"_"+strconv.Itoa(i)};used[name]=true
++	return name
++}
++func validLabSource(raw string)bool{
++	u,e:=url.Parse(raw);if e!=nil||u.Scheme!="https"||u.Hostname()==""||u.User!=nil||len(raw)>4096{return false}
++	h:=strings.ToLower(strings.TrimSuffix(u.Hostname(),"."))
++	if h=="localhost"||strings.HasSuffix(h,".localhost")||strings.HasSuffix(h,".local"){return false}
++	if ip,e:=netip.ParseAddr(h);e==nil{return ip.IsGlobalUnicast()&&!ip.IsPrivate()&&!ip.IsLoopback()&&!ip.IsLinkLocalUnicast()}
++	return strings.Contains(h,".")
++}
++func ValidateLabControl(c *LabControl)error{
++	).MatchString(c.NetworkID){return fmt.Errorf("invalid network ID")}
++	if c.IntervalMinutes==0{c.IntervalMinutes=60};if c.FailureRetryMinutes==0{c.FailureRetryMinutes=60};if c.FailureMaxMinutes==0{c.FailureMaxMinutes=1440}
++	if c.IntervalMinutes<5||c.IntervalMinutes>10080||c.FailureRetryMinutes<5||c.FailureMaxMinutes<c.FailureRetryMinutes||c.FailureMaxMinutes>10080{return fmt.Errorf("invalid scheduling limits")}
++	if c.InputMode!=""&&c.InputMode!="local"&&c.InputMode!="subscriptions"{return fmt.Errorf("invalid input mode")}
++	if c.AliveWorkers==0{c.AliveWorkers=32};if c.FetchWorkers==0{c.FetchWorkers=6};if c.ContentWorkers==0{c.ContentWorkers=16};if c.SpeedWorkers==0{c.SpeedWorkers=2}
++	if c.AliveWorkers<1||c.AliveWorkers>128||c.FetchWorkers<1||c.FetchWorkers>16||c.ContentWorkers<1||c.ContentWorkers>32||c.SpeedWorkers<1||c.SpeedWorkers>8{return fmt.Errorf("invalid worker limits")}
++	if c.Sources!=nil{
++		if len(*c.Sources)>20000{return fmt.Errorf("too many sources")}
++		seen:=map[string]bool{};out:=make([]string,0,len(*c.Sources))
++		for i,raw:=range *c.Sources{raw=strings.TrimSpace(raw);if !validLabSource(raw){return fmt.Errorf("invalid public HTTPS source at row %d",i+1)};if !seen[raw]{out=append(out,raw);seen[raw]=true}}
++		c.Sources=&out
++	}
++	if c.Quality!=nil{if _,e:=validateQuality(c.Quality);e!=nil{return e}}
++	if c.PublishURL!=""{
++		u,e:=url.Parse(c.PublishURL);if e!=nil||!validLabSource(c.PublishURL)||u.RawQuery!=""||u.Fragment!=""||!strings.HasSuffix(u.Path,"/aggregate/upload/"){return fmt.Errorf("publisher must be an HTTPS /aggregate/upload/ URL")}
++	}
++	if c.PublishUser==""{c.PublishUser="subscheck"};if strings.ContainsAny(c.PublishUser,":\r\n")||len(c.PublishUser)>128{return fmt.Errorf("invalid publisher username")}
++	return nil
++}
++func ParseLabControl(data []byte)(*LabControl,error){
++	var c LabControl
++	if e:=json.Unmarshal(bytes.TrimPrefix(data,[]byte{0xef,0xbb,0xbf}),&c);e!=nil{return nil,e}
++	if e:=ValidateLabControl(&c);e!=nil{return nil,e};return &c,nil
++}
++func ReadLabControl()(*LabControl,error){
++	path:=os.Getenv("SUB_CHECK_CONTROL_FILE")
++	if path!=""{
++		data,e:=readQualityFile(path,8<<20)
++		if e==nil{return ParseLabControl(data)};if !os.IsNotExist(e){return nil,e}
++	}
++	q,e:=loadQualitySettings(os.Getenv("SUB_CHECK_QUALITY_FILE"));if e!=nil{return nil,e}
++	c:=&LabControl{Quality:q,AliveWorkers:min(config.GlobalConfig.Concurrent,128),FetchWorkers:min(config.GlobalConfig.SubUrlsConcurrent,16)}
++	// Existing r10 manifest gets the new independent content pool.
++	if config.GlobalConfig.SpeedConcurrent>0{c.SpeedWorkers=min(config.GlobalConfig.SpeedConcurrent,8)}
++	if e=ValidateLabControl(c);e!=nil{return nil,e};return c,nil
++}
++type labCounters struct{
++	started,parsed,unique,scheduled atomic.Uint64
++	contentDone,contentPass,stableDone,stablePass,smallDone,smallPass,largeDone,largePass atomic.Uint64
++}
++var labProgress labCounters
++func resetLabProgress(){
++	for _,p:=range []*atomic.Uint64{&labProgress.parsed,&labProgress.unique,&labProgress.scheduled,&labProgress.contentDone,&labProgress.contentPass,&labProgress.stableDone,&labProgress.stablePass,&labProgress.smallDone,&labProgress.smallPass,&labProgress.largeDone,&labProgress.largePass}{p.Store(0)}
++	labProgress.started.Store(uint64(time.Now().Unix()))
++}
++func LabProgress()map[string]uint64{
++	return map[string]uint64{"started":labProgress.started.Load(),"parsed":labProgress.parsed.Load(),"unique":labProgress.unique.Load(),"scheduled":labProgress.scheduled.Load(),"alive_done":uint64(Progress.Load()),"alive_pass":uint64(Available.Load()),"content_done":labProgress.contentDone.Load(),"content_pass":labProgress.contentPass.Load(),"stable_done":labProgress.stableDone.Load(),"stable_pass":labProgress.stablePass.Load(),"small_done":labProgress.smallDone.Load(),"small_pass":labProgress.smallPass.Load(),"large_done":labProgress.largeDone.Load(),"large_pass":labProgress.largePass.Load()}
++}
+diff --git a/check/lab_store.go b/check/lab_store.go
+new file mode 100644
+--- /dev/null
++++ b/check/lab_store.go
+@@ -0,0 +1,105 @@
++package check
++
++import (
++	"crypto/sha256"
++	"database/sql"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++	_ "modernc.org/sqlite"
++)
++
++// Each completed primary or quality observation is committed before the worker
++// advances. WAL recovery preserves committed results across process crashes.
++// No API exposes the connection configuration blobs.
++type labStore struct{ db *sql.DB; scope,run string; initial,limit int }
++func openLabStore(base string,c *LabControl,run string)(*labStore,error){
++	if c==nil{return nil,fmt.Errorf("missing lab settings")}
++	path:=filepath.Join(base,"lab.sqlite")
++	// Create with private permissions before the driver opens it.
++	f,e:=os.OpenFile(path,os.O_CREATE|os.O_RDWR,0600);if e!=nil{return nil,e};f.Close()
++	db,e:=sql.Open("sqlite",path);if e!=nil{return nil,e}
++	db.SetMaxOpenConns(1)
++	fail:=func(err error)(*labStore,error){db.Close();return nil,err}
++	for _,s:=range []string{
++		"PRAGMA busy_timeout=5000","PRAGMA journal_mode=WAL","PRAGMA synchronous=FULL",
++		"CREATE TABLE IF NOT EXISTS nodes(scope TEXT NOT NULL,id TEXT NOT NULL,config BLOB NOT NULL,last_check INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,failures INTEGER NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,id))",
++		"CREATE TABLE IF NOT EXISTS observations(scope TEXT NOT NULL,run TEXT NOT NULL,id TEXT NOT NULL,checked INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,quality BLOB,PRIMARY KEY(scope,run,id))",
++		"CREATE TABLE IF NOT EXISTS sources(scope TEXT NOT NULL,id TEXT NOT NULL,url TEXT NOT NULL,status TEXT NOT NULL,parsed INTEGER NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id))",
++		"CREATE TABLE IF NOT EXISTS memberships(scope TEXT NOT NULL,id TEXT NOT NULL,source TEXT NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id,source))",
++		"CREATE INDEX IF NOT EXISTS observations_time ON observations(scope,checked)",
++	}{if _,e=db.Exec(s);e!=nil{return fail(e)}}
++	return &labStore{db:db,scope:labScope(c),run:run,initial:c.FailureRetryMinutes,limit:c.FailureMaxMinutes},nil
++}
++func labScope(c *LabControl)string{
++	// Quality thresholds are deliberately excluded: only primary failures are deferred.
++	v:=fmt.Sprintf("%s|%s|strict=%t|timeout=%d",c.NetworkID,config.GlobalConfig.AliveTestUrl,c.Quality!=nil,config.GlobalConfig.Timeout)
++	h:=sha256.Sum256([]byte(v));return hex.EncodeToString(h[:])
++}
++func(s *labStore)close(){s.db.Close()}
++func retryDelay(initial,limit,failures int)time.Duration{
++	n:=initial
++	for i:=1;i<failures&&n<limit;i++{n=min(n*2,limit)}
++	return time.Duration(n)*time.Minute
++}
++func(s *labStore)due(id string,now time.Time)(bool,bool,error){
++	var alive,failures int;var last int64
++	e:=s.db.QueryRow("SELECT alive,failures,last_check FROM nodes WHERE scope=? AND id=?",s.scope,id).Scan(&alive,&failures,&last)
++	if e==sql.ErrNoRows{return true,false,nil};if e!=nil{return true,false,e}
++	if alive!=0{return true,true,nil}
++	return !now.Before(time.Unix(last,0).Add(retryDelay(s.initial,s.limit,failures))),true,nil
++}
++func(s *labStore)probe(id string,p map[string]any,reason string,now time.Time)error{
++	if id==""{return nil}
++	// Local DB contains credentials: never export it with diagnostic reports.
++	raw,e:=json.Marshal(p);if e!=nil{return e}
++	alive:=0;if reason==""{alive=1}
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
++	_,e=tx.Exec("INSERT INTO nodes(scope,id,config,last_check,alive,reason,failures) VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET config=excluded.config,last_check=excluded.last_check,alive=excluded.alive,reason=excluded.reason,failures=CASE WHEN excluded.alive=1 THEN 0 ELSE nodes.failures+1 END,latency_ms=0",s.scope,id,raw,now.Unix(),alive,reason,1-alive);if e!=nil{return e}
++	_,e=tx.Exec("INSERT INTO observations(scope,run,id,checked,alive,reason) VALUES(?,?,?,?,?,?) ON CONFLICT(scope,run,id) DO UPDATE SET checked=excluded.checked,alive=excluded.alive,reason=excluded.reason",s.scope,s.run,id,now.Unix(),alive,reason);if e!=nil{return e}
++	return tx.Commit()
++}
++func(s *labStore)latency(id string,ms int64)error{
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
++	if _,e=tx.Exec("UPDATE nodes SET latency_ms=? WHERE scope=? AND id=?",ms,s.scope,id);e!=nil{return e}
++	if _,e=tx.Exec("UPDATE observations SET latency_ms=? WHERE scope=? AND run=? AND id=?",ms,s.scope,s.run,id);e!=nil{return e}
++	return tx.Commit()
++}
++func(s *labStore)quality(id string,o qualityOutcome)error{
++	raw,e:=json.Marshal(map[string]any{"stage":o.stage,"content":o.content,"repeats":o.repeats,"small_mbps":o.small,"large_mbps":o.large,"header_ms":o.ttfbMS,"body_mbps":o.bodyMbps,"targets":o.targets,"failure":o.failure});if e!=nil{return e}
++	_,e=s.db.Exec("UPDATE observations SET quality=? WHERE scope=? AND run=? AND id=?",raw,s.scope,s.run,id)
++	return e
++}
++func(s *labStore)memberships(nodes map[string]*auditNode,sources map[string]*auditSource)error{
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback();now:=time.Now().Unix()
++	src,e:=tx.Prepare("INSERT INTO sources VALUES(?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET url=excluded.url,status=excluded.status,parsed=excluded.parsed,last_seen=excluded.last_seen");if e!=nil{return e};defer src.Close()
++	for id,x:=range sources{if _,e=src.Exec(s.scope,id,x.url,x.status,x.parsed,now);e!=nil{return e}}
++	m,e:=tx.Prepare("INSERT INTO memberships VALUES(?,?,?,?) ON CONFLICT(scope,id,source) DO UPDATE SET last_seen=excluded.last_seen");if e!=nil{return e};defer m.Close()
++	for id,n:=range nodes{for sid:=range n.sources{if _,e=m.Exec(s.scope,id,sid,now);e!=nil{return e}}}
++	return tx.Commit()
++}
++type LabDBStats struct{
++	Known int `json:"known"`
++	Alive int `json:"alive"`
++	Observations int `json:"observations"`
++	QualityObservations int `json:"quality_observations"`
++	Runs int `json:"runs"`
++	Bytes int64 `json:"bytes"`
++}
++func ReadLabDBStats(base string,c *LabControl)(LabDBStats,error){
++	var out LabDBStats
++	path:=filepath.Join(base,"lab.sqlite")
++	st,e:=os.Stat(path);if os.IsNotExist(e){return out,nil};if e!=nil{return out,e};out.Bytes=st.Size()
++	if st,e:=os.Stat(path+"-wal");e==nil{out.Bytes+=st.Size()}
++	db,e:=sql.Open("sqlite",path);if e!=nil{return out,e};defer db.Close();db.SetMaxOpenConns(1)
++	if _,e=db.Exec("PRAGMA busy_timeout=1000");e!=nil{return out,e}
++	scope:=labScope(c)
++	if e=db.QueryRow("SELECT count(*),coalesce(sum(alive),0) FROM nodes WHERE scope=?",scope).Scan(&out.Known,&out.Alive);e!=nil{return out,e}
++	e=db.QueryRow("SELECT count(*),count(quality),count(DISTINCT run) FROM observations WHERE scope=?",scope).Scan(&out.Observations,&out.QualityObservations,&out.Runs)
++	return out,e
++}
+diff --git a/check/lab_store_test.go b/check/lab_store_test.go
+new file mode 100644
+--- /dev/null
++++ b/check/lab_store_test.go
+@@ -0,0 +1,20 @@
++package check
++
++import("testing";"time")
++func TestLabStoreRecovery(t *testing.T){
++	dir:=t.TempDir();c:=&LabControl{NetworkID:"test",FailureRetryMinutes:60,FailureMaxMinutes:240}
++	s,e:=openLabStore(dir,c,"run-a");if e!=nil{t.Fatal(e)}
++	now:=time.Now();p:=map[string]any{"type":"vless","server":"example.com"}
++	if e=s.probe("a",p,"timeout",now);e!=nil{t.Fatal(e)}
++	if e=s.probe("b",p,"",now);e!=nil{t.Fatal(e)}
++	if e=s.quality("b",qualityOutcome{stage:"passed",large:25});e!=nil{t.Fatal(e)}
++	s.close()
++	s,e=openLabStore(dir,c,"run-b");if e!=nil{t.Fatal(e)};defer s.close()
++	if due,known,e:=s.due("a",now.Add(time.Minute));e!=nil||due||!known{t.Fatalf("failure not deferred: %v %v %v",due,known,e)}
++	if due,_,_:=s.due("a",now.Add(61*time.Minute));!due{t.Fatal("failure never retried")}
++	if due,_,_:=s.due("b",now);!due{t.Fatal("alive incorrectly deferred")}
++	if e=s.probe("a",p,"timeout",now.Add(time.Hour));e!=nil{t.Fatal(e)}
++	if due,_,_:=s.due("a",now.Add(121*time.Minute));due{t.Fatal("backoff not increased")}
++	if retryDelay(60,240,99)!=4*time.Hour{t.Fatal("backoff not capped")}
++	stats,e:=ReadLabDBStats(dir,c);if e!=nil||stats.Known!=2||stats.Observations!=3||stats.QualityObservations!=1{t.Fatalf("%+v %v",stats,e)}
++}
+diff --git a/check/quality_diagnostics.go b/check/quality_diagnostics.go
+new file mode 100644
+--- /dev/null
++++ b/check/quality_diagnostics.go
+@@ -0,0 +1,44 @@
++package check
++
++import (
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++	"time"
++)
++
++type qualityTargetResult struct{
++	URL string `json:"url"`
++	OK bool `json:"ok"`
++	MS int64 `json:"ms"`
++	Reason string `json:"reason,omitempty"`
++}
++type speedDetails struct{TotalMbps,BodyMbps float64;HeaderMS int64}
++func qualityError(e error)string{
++	if e==nil{return ""}
++	s:=strings.ToLower(e.Error())
++	switch{
++	case strings.Contains(s,"marker"):return "marker_mismatch"
++	case strings.Contains(s,"hash"):return "hash_mismatch"
++	case strings.Contains(s,"timeout")||strings.Contains(s,"deadline"):return "timeout"
++	case strings.Contains(s,"certificate")||strings.Contains(s,"tls"):return "tls"
++	case strings.Contains(s,"status")||strings.Contains(s,"response"):return "http_response"
++	case strings.Contains(s,"incomplete")||strings.Contains(s,"payload"):return "incomplete_body"
++	case strings.Contains(s,"configuration"):return "invalid_config"
++	default:return "connection_or_io"
++	}
++}
++func qualitySpeedDetailed(c *http.Client,target string,size int64,timeout time.Duration)(speedDetails,error){
++	var m speedDetails
++	start:=time.Now()
++	r,e:=qualityRequest(c,target,timeout);if e!=nil{return m,e};defer r.Body.Close()
++	headers:=time.Now();m.HeaderMS=headers.Sub(start).Milliseconds()
++	if r.StatusCode!=200||(r.ContentLength>=0&&r.ContentLength!=size){return m,fmt.Errorf("unexpected speed response")}
++	n,e:=io.Copy(io.Discard,io.LimitReader(r.Body,size+1))
++	if e!=nil{return m,e};if n!=size{return m,fmt.Errorf("incomplete speed payload")}
++	end:=time.Now()
++	m.TotalMbps=float64(n)*8/end.Sub(start).Seconds()/1e6
++	m.BodyMbps=float64(n)*8/max(end.Sub(headers).Seconds(),0.000001)/1e6
++	return m,nil
++}
