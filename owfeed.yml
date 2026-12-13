@@ -21,6 +21,6 @@ signing:
 publish:
   - target: github-pages
 
-# Beszel packages arrive prebuilt and are verified by fetch-upstream.sh.
-# Do not rebuild the upstream APKs here.
+# Beszel and Proxy Lab arrive as independent verified releases.
+# The production feed does not build experimental checker packages.
 packages: []
