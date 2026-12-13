@@ -1,0 +1,3453 @@
+diff --git a/check/candidates.go b/check/candidates.go
+--- a/check/candidates.go
++++ b/check/candidates.go
+@@ -1,93 +1,97 @@
+-package check
+-
+-import (
+-	"context"
+-	"errors"
+-	"fmt"
+-	"os"
+-
+-	proxyutils "github.com/beck-8/subs-check/proxy"
+-	"gopkg.in/yaml.v3"
+-)
+-
+-const maxCandidateSpoolBytes = 128 << 20
+-
+-type candidateRecord struct {
+-	offset int64
+-	size   int
+-}
+-
+-type candidateSpool struct {
+-	audit   *sourceAudit
+-	file    *os.File
+-	records []candidateRecord
+-	totals  map[string]int
+-	seen    proxyutils.ConfigSet
+-	size    int64
+-	total   int
+-}
+-
+-func newCandidateSpool() (*candidateSpool, error) {
+-	file, err := os.CreateTemp("", "subs-check-candidates-*")
+-	if err != nil {
+-		return nil, err
+-	}
+-	// On Unix the checker can keep using the descriptor without a directory
+-	// entry. A forced shutdown then also releases the private candidate file.
+-	_ = os.Remove(file.Name())
+-	return &candidateSpool{
+-		file: file, totals: make(map[string]int), seen: make(proxyutils.ConfigSet),
+-	}, nil
+-}
+-
+-func (s *candidateSpool) close() {
+-	s.file.Close()
+-	_ = os.Remove(s.file.Name())
+-}
+-
+-func (s *candidateSpool) add(ctx context.Context, nodes []map[string]any) error {
+-	s.total += len(nodes)
+-	for _, node := range nodes {
+-		if err := ctx.Err(); err != nil {
+-			return err
+-		}
+-		if s.audit != nil { s.audit.add(node) }
+-		if !s.seen.Add(node) {
+-			continue
+-		}
+-		if s.audit.deferPreviousFailure(node) {
+-			continue
+-		}
+-		data, err := yaml.Marshal(node)
+-		if err != nil {
+-			return errors.New("не удалось подготовить конфигурацию к проверке")
+-		}
+-		limit := int64(maxCandidateSpoolBytes)
+-		if s.audit != nil { limit = 2 << 30 }
+-		if s.size+int64(len(data)) > limit {
+-			return fmt.Errorf("очередь проверки превышает %d МиБ", limit >> 20)
+-		}
+-		if _, err := s.file.Write(data); err != nil {
+-			return fmt.Errorf("не удалось записать очередь проверки: %w", err)
+-		}
+-		s.records = append(s.records, candidateRecord{offset: s.size, size: len(data)})
+-		s.size += int64(len(data))
+-		if source, ok := node["sub_url"].(string); ok {
+-			s.totals[source]++
+-		}
+-	}
+-	return nil
+-}
+-
+-func (s *candidateSpool) read(index int) (map[string]any, error) {
+-	record := s.records[index]
+-	data := make([]byte, record.size)
+-	if _, err := s.file.ReadAt(data, record.offset); err != nil {
+-		return nil, fmt.Errorf("не удалось прочитать очередь проверки: %w", err)
+-	}
+-	var node map[string]any
+-	if err := yaml.Unmarshal(data, &node); err != nil {
+-		return nil, errors.New("не удалось разобрать запись из очереди проверки")
+-	}
+-	return node, nil
+-}
++package check
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"os"
++
++	proxyutils "github.com/beck-8/subs-check/proxy"
++	"gopkg.in/yaml.v3"
++)
++
++const maxCandidateSpoolBytes = 128 << 20
++
++type candidateRecord struct {
++	offset int64
++	size   int
++}
++
++type candidateSpool struct {
++	audit   *sourceAudit
++	file    *os.File
++	records []candidateRecord
++	priorities []uint8
++	totals  map[string]int
++	seen    proxyutils.ConfigSet
++	size    int64
++	total   int
++}
++
++func newCandidateSpool() (*candidateSpool, error) {
++	file, err := os.CreateTemp("", "subs-check-candidates-*")
++	if err != nil {
++		return nil, err
++	}
++	// On Unix the checker can keep using the descriptor without a directory
++	// entry. A forced shutdown then also releases the private candidate file.
++	_ = os.Remove(file.Name())
++	return &candidateSpool{
++		file: file, totals: make(map[string]int), seen: make(proxyutils.ConfigSet),
++	}, nil
++}
++
++func (s *candidateSpool) close() {
++	s.file.Close()
++	_ = os.Remove(s.file.Name())
++}
++
++func (s *candidateSpool) add(ctx context.Context, nodes []map[string]any) error {
++	s.total += len(nodes)
++	for _, node := range nodes {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		if s.audit != nil { s.audit.add(node) }
++		if !s.seen.Add(node) {
++			continue
++		}
++		if s.audit.deferPreviousFailure(node) {
++			continue
++		}
++		data, err := yaml.Marshal(node)
++		if err != nil {
++			return errors.New("не удалось подготовить конфигурацию к проверке")
++		}
++		limit := int64(maxCandidateSpoolBytes)
++		if s.audit != nil { limit = 2 << 30 }
++		if s.size+int64(len(data)) > limit {
++			return fmt.Errorf("очередь проверки превышает %d МиБ", limit >> 20)
++		}
++		if _, err := s.file.Write(data); err != nil {
++			return fmt.Errorf("не удалось записать очередь проверки: %w", err)
++		}
++		s.records = append(s.records, candidateRecord{offset: s.size, size: len(data)})
++		var priority uint8
++		if s.audit!=nil {if n:=s.audit.nodes[proxyutils.ConfigID(node)];n!=nil{priority=n.priority}}
++		s.priorities=append(s.priorities,priority)
++		s.size += int64(len(data))
++		if source, ok := node["sub_url"].(string); ok {
++			s.totals[source]++
++		}
++	}
++	return nil
++}
++
++func (s *candidateSpool) read(index int) (map[string]any, error) {
++	record := s.records[index]
++	data := make([]byte, record.size)
++	if _, err := s.file.ReadAt(data, record.offset); err != nil {
++		return nil, fmt.Errorf("не удалось прочитать очередь проверки: %w", err)
++	}
++	var node map[string]any
++	if err := yaml.Unmarshal(data, &node); err != nil {
++		return nil, errors.New("не удалось разобрать запись из очереди проверки")
++	}
++	return node, nil
++}
+diff --git a/check/check.go b/check/check.go
+--- a/check/check.go
++++ b/check/check.go
+@@ -1,1091 +1,1094 @@
+-package check
+-
+-import (
+-	"context"
+-	"crypto/sha256"
+-	"errors"
+-	"fmt"
+-	"io"
+-	"log/slog"
+-	"math"
+-	"math/rand/v2"
+-	"net"
+-	"net/http"
+-	"net/url"
+-	"os"
+-	"regexp"
+-	"strconv"
+-	"strings"
+-	"sync"
+-	"sync/atomic"
+-	"syscall"
+-	"time"
+-
+-	"github.com/beck-8/subs-check/check/platform"
+-	"github.com/beck-8/subs-check/config"
+-	proxyutils "github.com/beck-8/subs-check/proxy"
+-	"github.com/juju/ratelimit"
+-	"github.com/metacubex/mihomo/adapter"
+-	_ "github.com/metacubex/mihomo/config" // init() sets dns.ParseNameServer, required by ParseProxy
+-	"github.com/metacubex/mihomo/constant"
+-)
+-
+-// Result 存储节点检测结果
+-type Result struct {
+-	SourceID      string
+-	Proxy         map[string]any
+-	Openai        *platform.OpenAIResult
+-	Youtube       string
+-	Netflix       *platform.NetflixResult
+-	Google        bool
+-	Cloudflare    bool
+-	Disney        *platform.DisneyResult
+-	Gemini        string
+-	TikTok        string
+-	Claude        string
+-	Spotify       string
+-	IP            string
+-	IPRisk        string
+-	Country       string
+-	Speed         int // KB/s
+-	SpeedMeasured bool
+-	QualityPassed bool
+-	Latency       time.Duration
+-}
+-
+-// aliveResult 存活检测通过的中间结果
+-type aliveResult struct {
+-	Proxy   map[string]any
+-	Latency time.Duration
+-}
+-
+-// ProxyChecker 处理代理检测的主要结构体
+-// Per-stage counts live on package-level atomics (Progress / Available /
+-// MediaDone / FilterPassed / SpeedDone / SpeedOk) so both the CLI progress
+-// UI and the web admin API can read them without plumbing through a pointer.
+-type ProxyChecker struct {
+-	results    []Result
+-	stats      *RoundStats
+-	proxyCount int
+-	progress   int32 // alive-stage done count; shared with showProgress
+-	available  int32 // alive-stage pass count;  shared with showProgress
+-}
+-
+-var Progress atomic.Uint32
+-var Available atomic.Uint32
+-var ProxyCount atomic.Uint32
+-var TotalBytes atomic.Uint64
+-var Phase atomic.Uint32 // 0=idle, 1=pipeline running
+-
+-// Pipeline-wide live counters. These are 0 when idle and reflect
+-// how many items have cleared each stage during an active run.
+-// AliveDone/AliveOk mirror Progress/Available for backward-compat
+-// with the single-phase progress UI.
+-var (
+-	MediaDone    atomic.Uint32 // checkMedia completions (pass-through, never drops)
+-	FilterPassed atomic.Uint32 // items that matched the filter and entered speed/collector
+-	SpeedDone    atomic.Uint32 // checkSpeed completions (pass + fail)
+-	SpeedOk      atomic.Uint32 // measurements that meet min-speed
+-)
+-
+-// PhaseResult 保存单个阶段的最终结果
+-type PhaseResult struct {
+-	Available uint32 `json:"available"`
+-	Total     uint32 `json:"total"`
+-}
+-
+-// PhaseResults 保存各阶段最终结果，供前端展示历史数据
+-var PhaseResults [4]atomic.Pointer[PhaseResult] // index 1-3 对应三个阶段
+-
+-func SavePhaseResult(phase int, available, total uint32) {
+-	if phase >= 1 && phase <= 3 {
+-		PhaseResults[phase].Store(&PhaseResult{Available: available, Total: total})
+-	}
+-}
+-
+-func GetPhaseResult(phase int) *PhaseResult {
+-	if phase >= 1 && phase <= 3 {
+-		return PhaseResults[phase].Load()
+-	}
+-	return nil
+-}
+-
+-func ResetPhaseResults() {
+-	for i := 1; i <= 3; i++ {
+-		PhaseResults[i].Store(nil)
+-	}
+-}
+-
+-var progressPaused atomic.Bool
+-var progressRendered atomic.Bool
+-
+-// activeCancelMu guards activeCancel.
+-var activeCancelMu sync.Mutex
+-
+-// activeCancel cancels the currently running phase. nil when idle or
+-// between phases; the per-phase dispatcher installs and clears it.
+-var activeCancel context.CancelFunc
+-
+-// RequestCancel aborts the currently running check phase, if any.
+-// Safe to call from any goroutine; no-op when idle.
+-// Phases installed after this call are unaffected (per-phase scope,
+-// matching the pre-context ForceClose-reset-between-phases behaviour).
+-//
+-// Deliberately silent: emitting a log here would land between the
+-// progress renderer's rows and get overwritten by the next frame's
+-// cursor-up escape. run() logs the cancellation after pauseProgress
+-// has parked the renderer.
+-func RequestCancel() {
+-	activeCancelMu.Lock()
+-	defer activeCancelMu.Unlock()
+-	if activeCancel != nil {
+-		activeCancel()
+-	}
+-}
+-
+-// installPhaseCancel registers cancel as the active phase canceller
+-// and returns a cleanup closure that cancels and clears it.
+-// Call the returned closure from a defer in the phase function.
+-func installPhaseCancel(cancel context.CancelFunc) func() {
+-	activeCancelMu.Lock()
+-	activeCancel = cancel
+-	activeCancelMu.Unlock()
+-	return func() {
+-		activeCancelMu.Lock()
+-		activeCancel = nil
+-		activeCancelMu.Unlock()
+-		cancel()
+-	}
+-}
+-
+-var Bucket *ratelimit.Bucket
+-
+-// effectiveConcurrency 计算阶段实际并发数
+-func effectiveConcurrency(phaseConcurrency, fallback, itemCount int) int {
+-	c := phaseConcurrency
+-	if c <= 0 {
+-		c = fallback
+-	}
+-	if itemCount < c {
+-		c = itemCount
+-	}
+-	if c < 1 {
+-		c = 1
+-	}
+-	return c
+-}
+-
+-// Check 执行代理检测的主函数
+-func Check(stats *RoundStats) (results []Result, retErr error) {
+-	if stats == nil { stats = &RoundStats{} }
+-	resetLabProgress()
+-	audit, err := newSourceAudit(os.Getenv("SUB_CHECK_AUDIT_DIR"))
+-	if err != nil { return nil, err }
+-	if audit != nil {
+-		stats.audit = audit
+-		defer func() {
+-			if err := audit.finish(results, retErr); err != nil && retErr == nil { retErr = err }
+-			stats.audit = nil
+-		}()
+-	}
+-	probe, err := url.Parse(config.GlobalConfig.AliveTestUrl)
+-	if err != nil || probe.Scheme != "https" || probe.Hostname() == "" || probe.User != nil {
+-		return nil, fmt.Errorf("alive-test-url должен быть HTTPS-адресом без учётных данных")
+-	}
+-	proxyutils.ResetRenameCounter()
+-
+-	ProxyCount.Store(0)
+-	Available.Store(0)
+-	Progress.Store(0)
+-	Phase.Store(0)
+-
+-	TotalBytes.Store(0)
+-
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer installPhaseCancel(cancel)()
+-	spool, err := newCandidateSpool()
+-	if err != nil {
+-		return nil, fmt.Errorf("не удалось создать очередь проверки: %w", err)
+-	}
+-	defer spool.close()
+-	spool.audit = audit
+-	local := os.Getenv("SUB_CHECK_LOCAL_INPUT")
+-	if audit != nil && audit.control != nil {
+-		if audit.control.InputMode == "subscriptions" { local = "" }
+-		if audit.control.InputMode == "local" && local == "" { return nil,fmt.Errorf("SUB_CHECK_LOCAL_INPUT is not set") }
+-		if audit.control.Sources != nil {
+-			ctx = proxyutils.WithLabSources(ctx,*audit.control.Sources,audit.control.FetchWorkers)
+-		}
+-	}
+-	if audit != nil && audit.quality != nil && config.GlobalConfig.SaveMethod != "local" {
+-		return nil,fmt.Errorf("quality lab requires save-method: local; use explicit quality publication")
+-	}
+-	if local != "" && audit != nil {
+-		nodes, err := loadQualityInput(local)
+-		if err != nil { return nil, err }
+-		audit.source("local:quality-input", "ok", len(nodes))
+-		if err := spool.add(ctx,nodes); err != nil { return nil,err }
+-		config.GlobalProxies = nil
+-	} else {
+-		if err := spool.add(ctx, config.GlobalProxies); err != nil {
+-			return nil, err
+-		}
+-		config.GlobalProxies = nil
+-		if err := proxyutils.GetProxies(ctx, func(nodes []map[string]any) error {
+-			return spool.add(ctx, nodes)
+-		}, audit.source); err != nil {
+-			return nil, fmt.Errorf("не удалось загрузить узлы: %w", err)
+-		}
+-	}
+-	spool.seen = nil
+-	slog.Info("Подготовлена очередь проверки", "parsed", spool.total, "unique", len(spool.records))
+-
+-	stats.Parsed = spool.total
+-	stats.Unique = len(spool.records)
+-	labProgress.parsed.Store(uint64(spool.total))
+-	if audit != nil { labProgress.unique.Store(uint64(len(audit.nodes))) }
+-	labProgress.scheduled.Store(uint64(len(spool.records)))
+-	checker := &ProxyChecker{stats: stats}
+-	return checker.runCandidates(ctx, cancel, len(spool.records), spool.read, spool.totals)
+-}
+-
+-// run drives the 4-stage pipeline: dispatch → alive → media+filter → speed → collect.
+-// Stages run concurrently, connected by channels. SuccessLimit cancels the whole
+-// pipeline as soon as the collector has gathered N passing items; in-flight work
+-// is drained and un-dispatched items are discarded.
+-func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, error) {
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer installPhaseCancel(cancel)()
+-	totals := make(map[string]int)
+-	for _, proxy := range proxies {
+-		if source, ok := proxy["sub_url"].(string); ok {
+-			totals[source]++
+-		}
+-	}
+-	return pc.runCandidates(ctx, cancel, len(proxies), func(i int) (map[string]any, error) {
+-		return proxies[i], nil
+-	}, totals)
+-}
+-
+-func (pc *ProxyChecker) runCandidates(ctx context.Context, cancel context.CancelFunc, total int,
+-	read func(int) (map[string]any, error), totals map[string]int) ([]Result, error) {
+-	if config.GlobalConfig.TotalSpeedLimit != 0 {
+-		Bucket = ratelimit.NewBucketWithRate(float64(config.GlobalConfig.TotalSpeedLimit*1024*1024), int64(config.GlobalConfig.TotalSpeedLimit*1024*1024/10))
+-	} else {
+-		Bucket = ratelimit.NewBucketWithRate(float64(math.MaxInt64), int64(math.MaxInt64))
+-	}
+-
+-	slog.Info("开始检测节点")
+-	slog.Info("当前参数", "timeout", config.GlobalConfig.Timeout, "enable-speedtest", config.GlobalConfig.SpeedTestUrl != "", "min-speed", config.GlobalConfig.MinSpeed, "download-timeout", config.GlobalConfig.DownloadTimeout, "download-mb", config.GlobalConfig.DownloadMB, "total-speed-limit", config.GlobalConfig.TotalSpeedLimit)
+-
+-	ResetPhaseResults()
+-
+-	done := make(chan bool)
+-	if config.GlobalConfig.PrintProgress {
+-		go pc.showProgress(done)
+-	}
+-
+-	// Capture the speed-test URL once at pipeline start so the current run
+-	// stays consistent even if the user edits config mid-check. Otherwise
+-	// flipping the URL to empty mid-run would cause every in-flight speed
+-	// request to fail (no host) and silently drop nearly all results.
+-	speedTestURL := config.GlobalConfig.SpeedTestUrl
+-	hasSpeedTest := speedTestURL != "" || (pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil)
+-
+-	aliveConcurrency := effectiveConcurrency(config.GlobalConfig.Concurrent, config.GlobalConfig.Concurrent, total)
+-	mediaConcurrency := effectiveConcurrency(config.GlobalConfig.MediaConcurrent, config.GlobalConfig.Concurrent, total)
+-	speedConcurrency := effectiveConcurrency(config.GlobalConfig.SpeedConcurrent, config.GlobalConfig.Concurrent, total)
+-	qualityMode := pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil
+-	if pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.control != nil {
+-		c := pc.stats.audit.control
+-		if c.AliveWorkers > 0 { aliveConcurrency = effectiveConcurrency(c.AliveWorkers,32,total) }
+-		if qualityMode {
+-			mediaConcurrency = effectiveConcurrency(c.ContentWorkers,16,total)
+-			speedConcurrency = effectiveConcurrency(c.SpeedWorkers,2,total)
+-		}
+-	}
+-	slog.Info(fmt.Sprintf("启动流水线: 输入=%d, 并发(测活/媒体/测速)=%d/%d/%d", total, aliveConcurrency, mediaConcurrency, speedConcurrency))
+-
+-	// showProgress keeps reading pc.progress / pc.available / pc.proxyCount;
+-	// the alive stage owns these counters throughout the pipeline run.
+-	pc.resetPhaseCounters(total)
+-	Phase.Store(1)
+-	resumeProgress()
+-
+-	// Compile filter patterns once; media workers re-use the slice.
+-	patterns := CompileFilterPatterns()
+-	if len(patterns) > 0 {
+-		slog.Info(fmt.Sprintf("应用节点过滤规则，共 %d 个正则表达式", len(patterns)))
+-	}
+-
+-	// Channels sized to each stage's concurrency to keep buffering bounded.
+-	aliveIn := make(chan aliveTask, aliveConcurrency)
+-	mediaBuffer,speedBuffer:=mediaConcurrency,speedConcurrency
+-	if qualityMode { mediaBuffer=max(mediaBuffer,256);speedBuffer=max(speedBuffer,128) }
+-	mediaIn := make(chan mediaEntry, mediaBuffer)
+-	speedIn := make(chan pipelineItem, speedBuffer)
+-	collectIn := make(chan pipelineItem, speedConcurrency)
+-
+-	if config.GlobalConfig.ShuffleTestOrder {
+-		slog.Info("已打乱节点测试顺序，输出仍保持订阅原序")
+-	}
+-
+-	// Dispatcher
+-	dispatch := make(chan error, 1)
+-	go func() {
+-		dispatch <- pipelineDispatch(ctx, total, read, aliveIn)
+-	}()
+-
+-	// Alive workers
+-	aliveWg := pc.startAliveWorkers(ctx, aliveConcurrency, aliveIn, mediaIn)
+-	go func() { aliveWg.Wait(); close(mediaIn) }()
+-
+-	// Media workers (filter runs inline on each passing item)
+-	mediaWg := pc.startMediaWorkers(ctx, mediaConcurrency, mediaIn, speedIn, collectIn, hasSpeedTest, patterns)
+-	go func() {
+-		mediaWg.Wait()
+-		close(speedIn)
+-		if !hasSpeedTest {
+-			close(collectIn)
+-		}
+-	}()
+-
+-	// Speed workers (optional)
+-	if hasSpeedTest {
+-		speedWg := pc.startSpeedWorkers(ctx, speedConcurrency, speedIn, collectIn, speedTestURL)
+-		go func() { speedWg.Wait(); close(collectIn) }()
+-	}
+-
+-	// Collector: place items in pre-allocated slots to preserve subscription order.
+-	// The SuccessLimit hit notice is *not* logged here: emitting slog output
+-	// mid-render interleaves with the progress writer and breaks cursor-up
+-	// positioning. We remember whether we tripped the limit and log it after
+-	// pauseProgress has parked the renderer.
+-	out := make([]*Result, total)
+-	var finalPassed int32
+-	limitHit := false
+-	for item := range collectIn {
+-		r := item.r
+-		out[item.idx] = &r
+-		finalPassed++
+-		if config.GlobalConfig.SuccessLimit > 0 && finalPassed >= config.GlobalConfig.SuccessLimit && !limitHit {
+-			limitHit = true
+-			cancel()
+-		}
+-	}
+-
+-	pauseProgress()
+-
+-	if limitHit {
+-		slog.Warn(fmt.Sprintf("达到成功数量限制: %d，已停止流水线", config.GlobalConfig.SuccessLimit))
+-	} else if ctx.Err() != nil {
+-		// External cancel (RequestCancel via SIGHUP / HTTP force-close).
+-		// Logged here rather than in RequestCancel because emitting it
+-		// while the progress renderer is still drawing would let the
+-		// next frame's cursor-up escape overwrite the warn line.
+-		slog.Warn("收到取消信号，已停止流水线")
+-	}
+-
+-	// Snapshot per-stage results. Totals cascade: alive counts against input,
+-	// media counts against alive, speed counts against filter-passed.
+-	aliveOk := Available.Load()
+-	mediaDone := MediaDone.Load()
+-	filterPassed := FilterPassed.Load()
+-	SavePhaseResult(1, aliveOk, uint32(total))
+-	SavePhaseResult(2, mediaDone, aliveOk)
+-	if hasSpeedTest {
+-		SavePhaseResult(3, SpeedOk.Load(), filterPassed)
+-	}
+-
+-	// Flatten in subscription order, dropping empty slots.
+-	pc.results = make([]Result, 0, finalPassed)
+-	for _, r := range out {
+-		if r != nil {
+-			pc.results = append(pc.results, *r)
+-		}
+-	}
+-
+-	if config.GlobalConfig.PrintProgress {
+-		done <- true
+-	}
+-	Phase.Store(0)
+-
+-	if err := <-dispatch; err != nil {
+-		return nil, err
+-	}
+-	if !limitHit && ctx.Err() != nil {
+-		return nil, ctx.Err()
+-	}
+-
+-	slog.Info(fmt.Sprintf("存活节点数量: %d", aliveOk))
+-	if len(patterns) > 0 {
+-		slog.Info(fmt.Sprintf("过滤前节点数量: %d, 过滤后节点数量: %d", mediaDone, filterPassed))
+-	} else if hasSpeedTest {
+-		slog.Info(fmt.Sprintf("流媒体阶段通过数量: %d", filterPassed))
+-	}
+-	slog.Info(fmt.Sprintf("可用节点数量: %d", len(pc.results)))
+-	slog.Info(fmt.Sprintf("测试总消耗流量: %.3fGB", float64(TotalBytes.Load())/1024/1024/1024))
+-
+-	pc.checkSubscriptionSuccessRate(totals)
+-
+-	return pc.results, nil
+-}
+-
+-// ======= Pipeline types =======
+-
+-// aliveTask is an input proxy plus its original index (for order preservation).
+-type aliveTask struct {
+-	idx   int
+-	proxy map[string]any
+-}
+-
+-// mediaEntry carries an alive-pass proxy into the media stage.
+-type mediaEntry struct {
+-	idx int
+-	a   aliveResult
+-}
+-
+-// pipelineItem flows through filter, speed test, and the collector.
+-type pipelineItem struct {
+-	idx int
+-	r   Result
+-}
+-
+-// ======= Pipeline stages =======
+-//
+-// The pipeline runs alive / media+filter / speed concurrently, connected
+-// by channels. An idx field rides along each item so the collector can
+-// restore original subscription order before emitting the final slice.
+-//
+-// Cancellation: a single context.Context covers the entire pipeline.
+-// SuccessLimit causes the collector to cancel it once N passes have been
+-// gathered; goroutines then drain their inputs and exit.
+-
+-// pipelineDispatch feeds proxies into the alive stage. By default it dispatches
+-// in subscription order; with shuffle-test-order on, it dispatches in a random
+-// permutation so same-airport / multi-protocol nodes don't cluster in one test
+-// window. Either way each task carries its original index, so the collector
+-// restores subscription order on output regardless of dispatch sequence.
+-// Closes out on exit and honours ctx cancellation.
+-func pipelineDispatch(ctx context.Context, total int, read func(int) (map[string]any, error), out chan<- aliveTask) error {
+-	defer close(out)
+-
+-	order := make([]int, total)
+-	for i := range order {
+-		order[i] = i
+-	}
+-	if config.GlobalConfig.ShuffleTestOrder {
+-		rand.Shuffle(len(order), func(a, b int) { order[a], order[b] = order[b], order[a] })
+-	}
+-
+-	for _, i := range order {
+-		if ctx.Err() != nil {
+-			return nil
+-		}
+-		node, err := read(i)
+-		if err != nil {
+-			return err
+-		}
+-		select {
+-		case <-ctx.Done():
+-			return nil
+-		case out <- aliveTask{idx: i, proxy: node}:
+-		}
+-	}
+-	return nil
+-}
+-
+-// startAliveWorkers spawns n alive-check workers.
+-// Cancellation policy (middle stage): when cancel fires, workers stop
+-// pulling new items from their input queue *and* allow in-flight items
+-// to be dropped at the send boundary via a ctx-aware select. This
+-// prevents items queued at the time of cancel from triggering wasted
+-// work in the downstream media / speed stages.
+-// Items already classified as "passed speed" never get dropped — see
+-// startSpeedWorkers for the asymmetric policy at the last boundary.
+-func (pc *ProxyChecker) startAliveWorkers(ctx context.Context, n int, in <-chan aliveTask, out chan<- mediaEntry) *sync.WaitGroup {
+-	var wg sync.WaitGroup
+-	for i := 0; i < n; i++ {
+-		wg.Add(1)
+-		go func() {
+-			defer wg.Done()
+-			for t := range in {
+-				if ctx.Err() != nil {
+-					return
+-				}
+-				r := pc.checkAlive(t.proxy)
+-				pc.incrementProgress()
+-				if r == nil {
+-					continue
+-				}
+-				pc.incrementAvailable()
+-				select {
+-				case <-ctx.Done():
+-					return
+-				case out <- mediaEntry{idx: t.idx, a: *r}:
+-				}
+-			}
+-		}()
+-	}
+-	return &wg
+-}
+-
+-// startMediaWorkers spawns n media-check workers.
+-// checkMedia always produces a Result; the worker applies the filter inline
+-// and forwards passing items to speedOut (hasSpeed) or collectOut (!hasSpeed).
+-// Cancellation policy:
+-//   - hasSpeed: middle stage, ctx-aware select on speedOut (drops on cancel
+-//     race so cancel-dropped items don't waste a ~10s speed test)
+-//   - !hasSpeed: last stage, unconditional send to collectOut so items
+-//     classified as passing the filter are never dropped at the final hop
+-func (pc *ProxyChecker) startMediaWorkers(
+-	ctx context.Context,
+-	n int,
+-	in <-chan mediaEntry,
+-	speedOut, collectOut chan<- pipelineItem,
+-	hasSpeed bool,
+-	patterns []*regexp.Regexp,
+-) *sync.WaitGroup {
+-	var wg sync.WaitGroup
+-	for i := 0; i < n; i++ {
+-		wg.Add(1)
+-		go func() {
+-			defer wg.Done()
+-			for entry := range in {
+-				if ctx.Err() != nil {
+-					return
+-				}
+-				res := pc.checkMedia(entry.a)
+-				MediaDone.Add(1)
+-				if res == nil || !MatchesFilter(*res, patterns) {
+-					continue
+-				}
+-				FilterPassed.Add(1)
+-				if pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil {
+-					if !pc.stats.audit.prepareQuality(res) {
+-						// Content/stability failures stay in the alive output
+-						// without taking a scarce bandwidth worker.
+-						collectOut <- pipelineItem{idx:entry.idx,r:*res}
+-						continue
+-					}
+-				}
+-				if hasSpeed {
+-					select {
+-					case <-ctx.Done():
+-						return
+-					case speedOut <- pipelineItem{idx: entry.idx, r: *res}:
+-					}
+-				} else {
+-					// last stage — collector always reads collectIn, so the
+-					// unconditional send never blocks; guarantees every
+-					// filter-passed item ends up in the output.
+-					collectOut <- pipelineItem{idx: entry.idx, r: *res}
+-				}
+-			}
+-		}()
+-	}
+-	return &wg
+-}
+-
+-// startSpeedWorkers spawns n speed-test workers.
+-// All eligible items reach the collector. Speed is independent of liveness.
+-// ctx.Err is only checked at the top of the loop to avoid starting a
+-// fresh ~10s speed test once we've already tripped SuccessLimit.
+-//
+-// speedTestURL is passed through (captured at pipeline start) so the
+-// run stays self-consistent even if the user edits SpeedTestUrl in
+-// the config file mid-check.
+-func (pc *ProxyChecker) startSpeedWorkers(ctx context.Context, n int, in <-chan pipelineItem, out chan<- pipelineItem, speedTestURL string) *sync.WaitGroup {
+-	var wg sync.WaitGroup
+-	for i := 0; i < n; i++ {
+-		wg.Add(1)
+-		go func() {
+-			defer wg.Done()
+-			for item := range in {
+-				if ctx.Err() != nil {
+-					return
+-				}
+-				pc.checkSpeed(&item.r, speedTestURL)
+-				SpeedDone.Add(1)
+-				if (pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil && item.r.QualityPassed) ||
+-					((pc.stats == nil || pc.stats.audit == nil || pc.stats.audit.quality == nil) && item.r.SpeedMeasured && item.r.Speed >= config.GlobalConfig.MinSpeed) {
+-					SpeedOk.Add(1)
+-				}
+-				out <- item
+-			}
+-		}()
+-	}
+-	return &wg
+-}
+-
+-// checkAlive 检测单个代理是否存活
+-func (pc *ProxyChecker) checkAlive(proxy map[string]any) *aliveResult {
+-	if os.Getenv("SUB_CHECK_SKIP") != "" {
+-		return &aliveResult{Proxy: proxy}
+-	}
+-
+-	httpClient := CreateClient(proxy)
+-	if httpClient == nil {
+-		pc.stats.recordProbe(proxy, "invalid_config")
+-		return nil
+-	}
+-	defer httpClient.Close()
+-
+-	httpClient.Client.CheckRedirect = func(*http.Request, []*http.Request) error {
+-		return http.ErrUseLastResponse
+-	}
+-	started := time.Now()
+-	var alive bool
+-	var err error
+-	if pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil {
+-		err = quality204(httpClient.Client,config.GlobalConfig.AliveTestUrl)
+-		alive = err == nil
+-	} else { alive,err = platform.CheckAlive(httpClient.Client) }
+-	if err != nil {
+-		reason := probeFailure(err)
+-		pc.stats.recordProbe(proxy, reason)
+-		slog.Debug("Не пройдена проверка доступности", "reason", reason)
+-		return nil
+-	}
+-	if !alive {
+-		pc.stats.recordProbe(proxy, "http_status")
+-		return nil
+-	}
+-
+-	pc.stats.recordProbe(proxy, "")
+-	latency := time.Since(started)
+-	if pc.stats != nil && pc.stats.audit != nil { pc.stats.audit.latency(proxy, latency) }
+-	return &aliveResult{Proxy: proxy, Latency: latency}
+-}
+-
+-// checkSpeed attaches a measurement when the speed test succeeds.
+-func (pc *ProxyChecker) checkSpeed(r *Result, speedTestURL string) {
+-	if os.Getenv("SUB_CHECK_SKIP") != "" {
+-		return
+-	}
+-
+-	if pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil {
+-		pc.stats.audit.checkQuality(r)
+-		return
+-	}
+-
+-	httpClient := CreateClient(r.Proxy)
+-	if httpClient == nil {
+-		return
+-	}
+-	defer httpClient.Close()
+-
+-	if pc.stats != nil && pc.stats.audit != nil {
+-		speed, err := auditSpeed(httpClient.Client, speedTestURL)
+-		if err == nil { r.Speed = speed; r.SpeedMeasured = true }
+-		return
+-	}
+-	speed, _, err := platform.CheckSpeed(httpClient.Client, Bucket, httpClient.BytesRead, speedTestURL)
+-	if err != nil {
+-		return
+-	}
+-
+-	r.Speed = speed
+-	r.SpeedMeasured = true
+-}
+-
+-// checkMedia 执行流媒体检测和必要的国家查询。
+-// 不会丢弃节点,不会修改 proxy["name"];检测结果写入 Result 的结构化字段。
+-// Counter updates are owned by the caller (media pipeline worker).
+-func (pc *ProxyChecker) checkMedia(a aliveResult) *Result {
+-	res := &Result{Proxy: a.Proxy, Latency: a.Latency}
+-
+-	if os.Getenv("SUB_CHECK_SKIP") != "" {
+-		return res
+-	}
+-
+-	httpClient := CreateClient(a.Proxy)
+-	if httpClient == nil {
+-		return res
+-	}
+-	defer httpClient.Close()
+-
+-	res.Country, res.IP = proxyutils.GetProxyCountry(httpClient.Client)
+-	if config.GlobalConfig.MediaCheck {
+-		mediaTimeout := config.GlobalConfig.MediaCheckTimeout
+-		if mediaTimeout <= 0 {
+-			mediaTimeout = 10
+-		}
+-		mediaClient := &http.Client{
+-			Transport: httpClient.Client.Transport,
+-			Timeout:   time.Duration(mediaTimeout) * time.Second,
+-		}
+-
+-		// 并行检测所有平台
+-		var mediaWg sync.WaitGroup
+-		for _, plat := range config.GlobalConfig.Platforms {
+-			switch plat {
+-			case "openai":
+-				mediaWg.Add(1)
+-				go func() {
+-					defer mediaWg.Done()
+-					res.Openai = platform.CheckOpenAI(mediaClient)
+-				}()
+-			case "youtube":
+-				mediaWg.Add(1)
+-				go func() {
+-					defer mediaWg.Done()
+-					if region, _ := platform.CheckYoutube(mediaClient); region != "" {
+-						res.Youtube = region
+-					}
+-				}()
+-			case "netflix":
+-				mediaWg.Add(1)
+-				go func() {
+-					defer mediaWg.Done()
+-					nf, _ := platform.CheckNetflix(mediaClient)
+-					res.Netflix = nf
+-				}()
+-			case "disney":
+-				mediaWg.Add(1)
+-				go func() {
+-					defer mediaWg.Done()
+-					d, _ := platform.CheckDisney(mediaClient)
+-					res.Disney = d
+-				}()
+-			case "gemini":
+-				mediaWg.Add(1)
+-				go func() {
+-					defer mediaWg.Done()
+-					if region, _ := platform.CheckGemini(mediaClient); region != "" {
+-						res.Gemini = region
+-					}
+-				}()
+-			case "claude":
+-				mediaWg.Add(1)
+-				go func() {
+-					defer mediaWg.Done()
+-					if region, _ := platform.CheckClaude(mediaClient); region != "" {
+-						res.Claude = region
+-					}
+-				}()
+-			case "spotify":
+-				mediaWg.Add(1)
+-				go func() {
+-					defer mediaWg.Done()
+-					if region, _ := platform.CheckSpotify(mediaClient); region != "" {
+-						res.Spotify = region
+-					}
+-				}()
+-			case "iprisk":
+-				mediaWg.Add(1)
+-				go func() {
+-					defer mediaWg.Done()
+-					if res.IP == "" {
+-						return
+-					}
+-					risk, err := platform.CheckIPRisk(mediaClient, res.IP)
+-					if err == nil {
+-						res.IPRisk = risk
+-					} else {
+-						slog.Debug("Не удалось проверить ограничения выходного IP")
+-					}
+-				}()
+-			case "tiktok":
+-				mediaWg.Add(1)
+-				go func() {
+-					defer mediaWg.Done()
+-					if region, _ := platform.CheckTikTok(mediaClient); region != "" {
+-						res.TikTok = region
+-					}
+-				}()
+-			}
+-		}
+-		mediaWg.Wait()
+-	}
+-
+-	return res
+-}
+-
+-// pauseProgress 暂停进度条并换行，确保后续日志不会与进度条混在一行
+-func pauseProgress() {
+-	progressPaused.Store(true)
+-	time.Sleep(150 * time.Millisecond) // 等待进度条goroutine停止输出
+-	if progressRendered.Load() {
+-		fmt.Println()                 // 仅在进度条实际输出过时才换行
+-		progressRendered.Store(false) // 标记换行已收尾,避免后续 done 信号重复换行
+-	}
+-}
+-
+-// resumeProgress 恢复进度条显示
+-func resumeProgress() {
+-	progressRendered.Store(false)
+-	progressPaused.Store(false)
+-}
+-
+-// 辅助方法
+-func (pc *ProxyChecker) incrementProgress() {
+-	atomic.AddInt32(&pc.progress, 1)
+-	Progress.Add(1)
+-}
+-
+-func (pc *ProxyChecker) incrementAvailable() {
+-	atomic.AddInt32(&pc.available, 1)
+-	Available.Add(1)
+-}
+-
+-func (pc *ProxyChecker) resetPhaseCounters(count int) {
+-	// Cancellation is scoped per-phase via installPhaseCancel, no reset needed here.
+-	pc.proxyCount = count
+-	atomic.StoreInt32(&pc.progress, 0)
+-	atomic.StoreInt32(&pc.available, 0)
+-	Progress.Store(0)
+-	Available.Store(0)
+-	ProxyCount.Store(uint32(count))
+-
+-	// Reset downstream pipeline counters as well so a fresh run doesn't
+-	// inherit totals from a previous one (affects both the web admin UI
+-	// and the three-line CLI progress renderer).
+-	MediaDone.Store(0)
+-	FilterPassed.Store(0)
+-	SpeedDone.Store(0)
+-	SpeedOk.Store(0)
+-}
+-
+-// checkSubscriptionSuccessRate 检查订阅成功率并发出警告
+-func (pc *ProxyChecker) checkSubscriptionSuccessRate(totals map[string]int) {
+-	// 统计每个订阅的节点总数和成功数
+-	subStats := make(map[string]struct {
+-		total   int
+-		success int
+-	})
+-
+-	for source, count := range totals {
+-		stats := subStats[source]
+-		stats.total = count
+-		subStats[source] = stats
+-	}
+-
+-	// 统计成功节点的订阅来源
+-	for i := range pc.results {
+-		result := &pc.results[i]
+-		if result.Proxy != nil {
+-			if subUrl, ok := result.Proxy["sub_url"].(string); ok {
+-				stats := subStats[subUrl]
+-				stats.success++
+-				subStats[subUrl] = stats
+-				result.SourceID = sourceID(subUrl)
+-			}
+-			delete(result.Proxy, "sub_url")
+-			// 可以保持127.0.0.1:8199/sub/all.yaml中的节点tag
+-			if subTag, ok := result.Proxy["sub_tag"].(string); ok {
+-				if subTag == "" {
+-					delete(result.Proxy, "sub_tag")
+-				}
+-			}
+-		}
+-	}
+-
+-	if pc.stats != nil {
+-		pc.stats.Sources = make(map[string]SourceCounts, len(subStats))
+-	}
+-	for subUrl, stats := range subStats {
+-		if pc.stats != nil {
+-			pc.stats.Sources[sourceID(subUrl)] = SourceCounts{Unique: stats.total, Usable: stats.success}
+-		}
+-		if stats.total > 0 {
+-			successRate := float32(stats.success) / float32(stats.total)
+-
+-			// 如果成功率低于x，发出警告
+-			if successRate < config.GlobalConfig.SuccessRate {
+-				slog.Warn("Низкая доля рабочих узлов", "source_id", sourceID(subUrl),
+-					"总节点数", stats.total,
+-					"成功节点数", stats.success,
+-					"成功占比", fmt.Sprintf("%.2f%%", successRate*100))
+-			} else {
+-				slog.Debug("Статистика подписки", "source_id", sourceID(subUrl),
+-					"总节点数", stats.total,
+-					"成功节点数", stats.success,
+-					"成功占比", fmt.Sprintf("%.2f%%", successRate*100))
+-			}
+-		}
+-	}
+-}
+-
+-func sourceID(rawURL string) string {
+-	sum := sha256.Sum256([]byte(rawURL))
+-	return fmt.Sprintf("%x", sum[:12])
+-}
+-
+-func probeFailure(err error) string {
+-	var dns *net.DNSError
+-	switch {
+-	case errors.As(err, &dns):
+-		return "dns"
+-	case errors.Is(err, context.DeadlineExceeded):
+-		return "timeout"
+-	case errors.Is(err, syscall.ECONNREFUSED):
+-		return "connection_refused"
+-	case errors.Is(err, syscall.ECONNRESET):
+-		return "connection_reset"
+-	case errors.Is(err, io.EOF):
+-		return "eof"
+-	}
+-	detail := err.Error()
+-	switch {
+-	case strings.Contains(detail, "unexpected HTTP status:"):
+-		return "http_status"
+-	case strings.Contains(detail, "tls:") || strings.Contains(detail, "x509:"):
+-		return "tls"
+-	default:
+-		return "connection"
+-	}
+-}
+-
+-// statsConn wraps net.Conn to count bytes read and apply rate limiting
+-type statsConn struct {
+-	net.Conn
+-	bytesRead *uint64
+-	bucket    *ratelimit.Bucket
+-}
+-
+-func (c *statsConn) Read(b []byte) (n int, err error) {
+-	// 速度限制（全局）
+-	if c.bucket != nil {
+-		c.bucket.Wait(int64(len(b)))
+-	}
+-
+-	n, err = c.Conn.Read(b)
+-	atomic.AddUint64(c.bytesRead, uint64(n))
+-
+-	return n, err
+-}
+-
+-// CreateClient creates and returns an http.Client with a Close function
+-type ProxyClient struct {
+-	*http.Client
+-	proxy     constant.Proxy
+-	BytesRead *uint64
+-
+-	ctx    context.Context // done on Close, stops watchdog
+-	cancel context.CancelFunc
+-}
+-
+-func CreateClient(mapping map[string]any) *ProxyClient {
+-	proxy, err := adapter.ParseProxy(mapping)
+-	if err != nil {
+-		reason := "invalid_configuration"
+-		switch {
+-		case strings.Contains(err.Error(), "unknown method"):
+-			reason = "unknown_cipher"
+-		case strings.Contains(err.Error(), "REALITY requires TLS"):
+-			reason = "reality_without_tls"
+-		}
+-		slog.Debug("Не удалось создать клиент Mihomo", "type", mapping["type"], "reason", reason)
+-		return nil
+-	}
+-
+-	var bytesRead uint64
+-	baseTransport := &http.Transport{
+-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+-			host, port, err := net.SplitHostPort(addr)
+-			if err != nil {
+-				return nil, err
+-			}
+-			var u16Port uint16
+-			if port, err := strconv.ParseUint(port, 10, 16); err == nil {
+-				u16Port = uint16(port)
+-			}
+-			conn, err := proxy.DialContext(ctx, &constant.Metadata{
+-				Host:    host,
+-				DstPort: u16Port,
+-			})
+-			if err != nil {
+-				return nil, err
+-			}
+-			return &statsConn{
+-				Conn:      conn,
+-				bytesRead: &bytesRead,
+-				bucket:    Bucket,
+-			}, nil
+-		},
+-		DisableKeepAlives: true,
+-	}
+-
+-	ctx, cancel := context.WithCancel(context.Background())
+-	pc := &ProxyClient{
+-		Client: &http.Client{
+-			Timeout:   time.Duration(config.GlobalConfig.Timeout) * time.Millisecond,
+-			Transport: baseTransport,
+-		},
+-		proxy:     proxy,
+-		BytesRead: &bytesRead,
+-		ctx:       ctx,
+-		cancel:    cancel,
+-	}
+-	go pc.watchdog(mapping["name"], clientLifetime())
+-	return pc
+-}
+-
+-// clientLifetime is a hang backstop, not a request timeout:
+-// 10x the largest per-request timeout, at least 10 minutes.
+-func clientLifetime() time.Duration {
+-	d := time.Duration(config.GlobalConfig.Timeout) * time.Millisecond
+-	d = max(d, time.Duration(config.GlobalConfig.MediaCheckTimeout)*time.Second)
+-	d = max(d, time.Duration(config.GlobalConfig.DownloadTimeout)*time.Second)
+-	return max(10*d, 10*time.Minute)
+-}
+-
+-// watchdog closes the proxy every second after lifetime until Close is called.
+-// Some transports ignore request timeouts (e.g. mihomo gun stuck in initOnce)
+-// and gun rebuilds its transport after Close, so one Close is not enough.
+-func (pc *ProxyClient) watchdog(name any, lifetime time.Duration) {
+-	timer := time.NewTimer(lifetime)
+-	defer timer.Stop()
+-	select {
+-	case <-pc.ctx.Done():
+-		return
+-	case <-timer.C:
+-	}
+-
+-	slog.Warn("节点检测超时仍未结束，强制关闭底层连接", "proxy", name)
+-	ticker := time.NewTicker(time.Second)
+-	defer ticker.Stop()
+-	for {
+-		pc.proxy.Close()
+-		select {
+-		case <-pc.ctx.Done():
+-			return
+-		case <-ticker.C:
+-		}
+-	}
+-}
+-
+-// Close closes the proxy client and cleans up resources
+-// 防止底层库有一些泄露，所以这里手动关闭
+-func (pc *ProxyClient) Close() {
+-	if pc.cancel != nil {
+-		pc.cancel()
+-	}
+-
+-	if pc.Client != nil {
+-		pc.Client.CloseIdleConnections()
+-	}
+-
+-	// 即使这里不关闭，底层GC的时候也会自动关闭
+-	// 这里及时的关闭，方便内存回收
+-	// 某些底层传输协议的 Close 可能阻塞，超时后放弃等待交由 GC 回收
+-	if pc.proxy != nil {
+-		proxy := pc.proxy
+-		done := make(chan struct{})
+-		go func() {
+-			proxy.Close()
+-			close(done)
+-		}()
+-		select {
+-		case <-done:
+-		case <-time.After(5 * time.Second):
+-			slog.Debug(fmt.Sprintf("关闭代理连接超时，交由GC回收: %v", proxy))
+-		}
+-	}
+-	pc.Client = nil
+-
+-	if pc.BytesRead != nil {
+-		TotalBytes.Add(atomic.LoadUint64(pc.BytesRead))
+-	}
+-}
++package check
++
++import (
++	"context"
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"io"
++	"log/slog"
++	"math"
++	"math/rand/v2"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"time"
++
++	"github.com/beck-8/subs-check/check/platform"
++	"github.com/beck-8/subs-check/config"
++	proxyutils "github.com/beck-8/subs-check/proxy"
++	"github.com/juju/ratelimit"
++	"github.com/metacubex/mihomo/adapter"
++	_ "github.com/metacubex/mihomo/config" // init() sets dns.ParseNameServer, required by ParseProxy
++	"github.com/metacubex/mihomo/constant"
++)
++
++// Result 存储节点检测结果
++type Result struct {
++	SourceID      string
++	Proxy         map[string]any
++	Openai        *platform.OpenAIResult
++	Youtube       string
++	Netflix       *platform.NetflixResult
++	Google        bool
++	Cloudflare    bool
++	Disney        *platform.DisneyResult
++	Gemini        string
++	TikTok        string
++	Claude        string
++	Spotify       string
++	IP            string
++	IPRisk        string
++	Country       string
++	Speed         int // KB/s
++	SpeedMeasured bool
++	QualityPassed bool
++	Latency       time.Duration
++}
++
++// aliveResult 存活检测通过的中间结果
++type aliveResult struct {
++	Proxy   map[string]any
++	Latency time.Duration
++}
++
++// ProxyChecker 处理代理检测的主要结构体
++// Per-stage counts live on package-level atomics (Progress / Available /
++// MediaDone / FilterPassed / SpeedDone / SpeedOk) so both the CLI progress
++// UI and the web admin API can read them without plumbing through a pointer.
++type ProxyChecker struct {
++	results    []Result
++	stats      *RoundStats
++	proxyCount int
++	progress   int32 // alive-stage done count; shared with showProgress
++	available  int32 // alive-stage pass count;  shared with showProgress
++}
++
++var Progress atomic.Uint32
++var Available atomic.Uint32
++var ProxyCount atomic.Uint32
++var TotalBytes atomic.Uint64
++var Phase atomic.Uint32 // 0=idle, 1=pipeline running
++
++// Pipeline-wide live counters. These are 0 when idle and reflect
++// how many items have cleared each stage during an active run.
++// AliveDone/AliveOk mirror Progress/Available for backward-compat
++// with the single-phase progress UI.
++var (
++	MediaDone    atomic.Uint32 // checkMedia completions (pass-through, never drops)
++	FilterPassed atomic.Uint32 // items that matched the filter and entered speed/collector
++	SpeedDone    atomic.Uint32 // checkSpeed completions (pass + fail)
++	SpeedOk      atomic.Uint32 // measurements that meet min-speed
++)
++
++// PhaseResult 保存单个阶段的最终结果
++type PhaseResult struct {
++	Available uint32 `json:"available"`
++	Total     uint32 `json:"total"`
++}
++
++// PhaseResults 保存各阶段最终结果，供前端展示历史数据
++var PhaseResults [4]atomic.Pointer[PhaseResult] // index 1-3 对应三个阶段
++
++func SavePhaseResult(phase int, available, total uint32) {
++	if phase >= 1 && phase <= 3 {
++		PhaseResults[phase].Store(&PhaseResult{Available: available, Total: total})
++	}
++}
++
++func GetPhaseResult(phase int) *PhaseResult {
++	if phase >= 1 && phase <= 3 {
++		return PhaseResults[phase].Load()
++	}
++	return nil
++}
++
++func ResetPhaseResults() {
++	for i := 1; i <= 3; i++ {
++		PhaseResults[i].Store(nil)
++	}
++}
++
++var progressPaused atomic.Bool
++var progressRendered atomic.Bool
++
++// activeCancelMu guards activeCancel.
++var activeCancelMu sync.Mutex
++
++// activeCancel cancels the currently running phase. nil when idle or
++// between phases; the per-phase dispatcher installs and clears it.
++var activeCancel context.CancelFunc
++
++// RequestCancel aborts the currently running check phase, if any.
++// Safe to call from any goroutine; no-op when idle.
++// Phases installed after this call are unaffected (per-phase scope,
++// matching the pre-context ForceClose-reset-between-phases behaviour).
++//
++// Deliberately silent: emitting a log here would land between the
++// progress renderer's rows and get overwritten by the next frame's
++// cursor-up escape. run() logs the cancellation after pauseProgress
++// has parked the renderer.
++func RequestCancel() {
++	activeCancelMu.Lock()
++	defer activeCancelMu.Unlock()
++	if activeCancel != nil {
++		activeCancel()
++	}
++}
++
++// installPhaseCancel registers cancel as the active phase canceller
++// and returns a cleanup closure that cancels and clears it.
++// Call the returned closure from a defer in the phase function.
++func installPhaseCancel(cancel context.CancelFunc) func() {
++	activeCancelMu.Lock()
++	activeCancel = cancel
++	activeCancelMu.Unlock()
++	return func() {
++		activeCancelMu.Lock()
++		activeCancel = nil
++		activeCancelMu.Unlock()
++		cancel()
++	}
++}
++
++var Bucket *ratelimit.Bucket
++
++// effectiveConcurrency 计算阶段实际并发数
++func effectiveConcurrency(phaseConcurrency, fallback, itemCount int) int {
++	c := phaseConcurrency
++	if c <= 0 {
++		c = fallback
++	}
++	if itemCount < c {
++		c = itemCount
++	}
++	if c < 1 {
++		c = 1
++	}
++	return c
++}
++
++// Check 执行代理检测的主函数
++func Check(stats *RoundStats) (results []Result, retErr error) {
++	if stats == nil { stats = &RoundStats{} }
++	resetLabProgress()
++	audit, err := newSourceAudit(os.Getenv("SUB_CHECK_AUDIT_DIR"))
++	if err != nil { return nil, err }
++	if audit != nil {
++		stats.audit = audit
++		defer func() {
++			if err := audit.finish(results, retErr); err != nil && retErr == nil { retErr = err }
++			stats.audit = nil
++		}()
++	}
++	probe, err := url.Parse(config.GlobalConfig.AliveTestUrl)
++	if err != nil || probe.Scheme != "https" || probe.Hostname() == "" || probe.User != nil {
++		return nil, fmt.Errorf("alive-test-url должен быть HTTPS-адресом без учётных данных")
++	}
++	proxyutils.ResetRenameCounter()
++
++	ProxyCount.Store(0)
++	Available.Store(0)
++	Progress.Store(0)
++	Phase.Store(0)
++
++	TotalBytes.Store(0)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer installPhaseCancel(cancel)()
++	spool, err := newCandidateSpool()
++	if err != nil {
++		return nil, fmt.Errorf("не удалось создать очередь проверки: %w", err)
++	}
++	defer spool.close()
++	spool.audit = audit
++	local := os.Getenv("SUB_CHECK_LOCAL_INPUT")
++	if audit != nil && audit.control != nil {
++		if audit.control.InputMode == "subscriptions" { local = "" }
++		if audit.control.InputMode == "local" && local == "" { return nil,fmt.Errorf("SUB_CHECK_LOCAL_INPUT is not set") }
++		if audit.control.Sources != nil {
++			ctx = proxyutils.WithLabSources(ctx,*audit.control.Sources,audit.control.FetchWorkers)
++		}
++	}
++	if audit != nil && audit.quality != nil && config.GlobalConfig.SaveMethod != "local" {
++		return nil,fmt.Errorf("quality lab requires save-method: local; use explicit quality publication")
++	}
++	if local != "" && audit != nil {
++		nodes, err := loadQualityInput(local)
++		if err != nil { return nil, err }
++		audit.source("local:quality-input", "ok", len(nodes))
++		if err := spool.add(ctx,nodes); err != nil { return nil,err }
++		if provenance:=os.Getenv("SUB_CHECK_PROVENANCE_DIR");provenance!=""{if err:=audit.restoreProvenance(provenance);err!=nil{return nil,fmt.Errorf("historical provenance: %w",err)}}
++		config.GlobalProxies = nil
++	} else {
++		if err := spool.add(ctx, config.GlobalProxies); err != nil {
++			return nil, err
++		}
++		config.GlobalProxies = nil
++		if err := proxyutils.GetProxies(ctx, func(nodes []map[string]any) error {
++			return spool.add(ctx, nodes)
++		}, audit.source); err != nil {
++			return nil, fmt.Errorf("не удалось загрузить узлы: %w", err)
++		}
++	}
++	spool.seen = nil
++	slog.Info("Подготовлена очередь проверки", "parsed", spool.total, "unique", len(spool.records))
++
++	stats.Parsed = spool.total
++	stats.Unique = len(spool.records)
++	labProgress.parsed.Store(uint64(spool.total))
++	if audit != nil { labProgress.unique.Store(uint64(len(audit.nodes))) }
++	labProgress.scheduled.Store(uint64(len(spool.records)))
++	checker := &ProxyChecker{stats: stats}
++	return checker.runCandidates(ctx, cancel, len(spool.records), spool.read, spool.totals, spool.priorities)
++}
++
++// run drives the 4-stage pipeline: dispatch → alive → media+filter → speed → collect.
++// Stages run concurrently, connected by channels. SuccessLimit cancels the whole
++// pipeline as soon as the collector has gathered N passing items; in-flight work
++// is drained and un-dispatched items are discarded.
++func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, error) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer installPhaseCancel(cancel)()
++	totals := make(map[string]int)
++	for _, proxy := range proxies {
++		if source, ok := proxy["sub_url"].(string); ok {
++			totals[source]++
++		}
++	}
++	return pc.runCandidates(ctx, cancel, len(proxies), func(i int) (map[string]any, error) {
++		return proxies[i], nil
++	}, totals)
++}
++
++func (pc *ProxyChecker) runCandidates(ctx context.Context, cancel context.CancelFunc, total int,
++	read func(int) (map[string]any, error), totals map[string]int, priorities ...[]uint8) ([]Result, error) {
++	if config.GlobalConfig.TotalSpeedLimit != 0 {
++		Bucket = ratelimit.NewBucketWithRate(float64(config.GlobalConfig.TotalSpeedLimit*1024*1024), int64(config.GlobalConfig.TotalSpeedLimit*1024*1024/10))
++	} else {
++		Bucket = ratelimit.NewBucketWithRate(float64(math.MaxInt64), int64(math.MaxInt64))
++	}
++
++	slog.Info("开始检测节点")
++	slog.Info("当前参数", "timeout", config.GlobalConfig.Timeout, "enable-speedtest", config.GlobalConfig.SpeedTestUrl != "", "min-speed", config.GlobalConfig.MinSpeed, "download-timeout", config.GlobalConfig.DownloadTimeout, "download-mb", config.GlobalConfig.DownloadMB, "total-speed-limit", config.GlobalConfig.TotalSpeedLimit)
++
++	ResetPhaseResults()
++
++	done := make(chan bool)
++	if config.GlobalConfig.PrintProgress {
++		go pc.showProgress(done)
++	}
++
++	// Capture the speed-test URL once at pipeline start so the current run
++	// stays consistent even if the user edits config mid-check. Otherwise
++	// flipping the URL to empty mid-run would cause every in-flight speed
++	// request to fail (no host) and silently drop nearly all results.
++	speedTestURL := config.GlobalConfig.SpeedTestUrl
++	hasSpeedTest := speedTestURL != "" || (pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil)
++
++	aliveConcurrency := effectiveConcurrency(config.GlobalConfig.Concurrent, config.GlobalConfig.Concurrent, total)
++	mediaConcurrency := effectiveConcurrency(config.GlobalConfig.MediaConcurrent, config.GlobalConfig.Concurrent, total)
++	speedConcurrency := effectiveConcurrency(config.GlobalConfig.SpeedConcurrent, config.GlobalConfig.Concurrent, total)
++	qualityMode := pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil
++	if pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.control != nil {
++		c := pc.stats.audit.control
++		if c.AliveWorkers > 0 { aliveConcurrency = effectiveConcurrency(c.AliveWorkers,32,total) }
++		if qualityMode {
++			mediaConcurrency = effectiveConcurrency(c.ContentWorkers,16,total)
++			speedConcurrency = effectiveConcurrency(c.SpeedWorkers,2,total)
++		}
++	}
++	slog.Info(fmt.Sprintf("启动流水线: 输入=%d, 并发(测活/媒体/测速)=%d/%d/%d", total, aliveConcurrency, mediaConcurrency, speedConcurrency))
++
++	// showProgress keeps reading pc.progress / pc.available / pc.proxyCount;
++	// the alive stage owns these counters throughout the pipeline run.
++	pc.resetPhaseCounters(total)
++	Phase.Store(1)
++	resumeProgress()
++
++	// Compile filter patterns once; media workers re-use the slice.
++	patterns := CompileFilterPatterns()
++	if len(patterns) > 0 {
++		slog.Info(fmt.Sprintf("应用节点过滤规则，共 %d 个正则表达式", len(patterns)))
++	}
++
++	// Channels sized to each stage's concurrency to keep buffering bounded.
++	aliveIn := make(chan aliveTask, aliveConcurrency)
++	mediaBuffer,speedBuffer:=mediaConcurrency,speedConcurrency
++	if qualityMode { mediaBuffer=max(mediaBuffer,256);speedBuffer=max(speedBuffer,128) }
++	mediaIn := make(chan mediaEntry, mediaBuffer)
++	speedIn := make(chan pipelineItem, speedBuffer)
++	collectIn := make(chan pipelineItem, speedConcurrency)
++
++	if config.GlobalConfig.ShuffleTestOrder {
++		slog.Info("已打乱节点测试顺序，输出仍保持订阅原序")
++	}
++
++	// Dispatcher
++	dispatch := make(chan error, 1)
++	go func() {
++		dispatch <- pipelineDispatch(ctx, total, read, aliveIn, priorities...)
++	}()
++
++	// Alive workers
++	aliveWg := pc.startAliveWorkers(ctx, aliveConcurrency, aliveIn, mediaIn)
++	go func() { aliveWg.Wait(); close(mediaIn) }()
++
++	// Media workers (filter runs inline on each passing item)
++	mediaWg := pc.startMediaWorkers(ctx, mediaConcurrency, mediaIn, speedIn, collectIn, hasSpeedTest, patterns)
++	go func() {
++		mediaWg.Wait()
++		close(speedIn)
++		if !hasSpeedTest {
++			close(collectIn)
++		}
++	}()
++
++	// Speed workers (optional)
++	if hasSpeedTest {
++		speedWg := pc.startSpeedWorkers(ctx, speedConcurrency, speedIn, collectIn, speedTestURL)
++		go func() { speedWg.Wait(); close(collectIn) }()
++	}
++
++	// Collector: place items in pre-allocated slots to preserve subscription order.
++	// The SuccessLimit hit notice is *not* logged here: emitting slog output
++	// mid-render interleaves with the progress writer and breaks cursor-up
++	// positioning. We remember whether we tripped the limit and log it after
++	// pauseProgress has parked the renderer.
++	out := make([]*Result, total)
++	var finalPassed int32
++	limitHit := false
++	for item := range collectIn {
++		r := item.r
++		out[item.idx] = &r
++		finalPassed++
++		if config.GlobalConfig.SuccessLimit > 0 && finalPassed >= config.GlobalConfig.SuccessLimit && !limitHit {
++			limitHit = true
++			cancel()
++		}
++	}
++
++	pauseProgress()
++
++	if limitHit {
++		slog.Warn(fmt.Sprintf("达到成功数量限制: %d，已停止流水线", config.GlobalConfig.SuccessLimit))
++	} else if ctx.Err() != nil {
++		// External cancel (RequestCancel via SIGHUP / HTTP force-close).
++		// Logged here rather than in RequestCancel because emitting it
++		// while the progress renderer is still drawing would let the
++		// next frame's cursor-up escape overwrite the warn line.
++		slog.Warn("收到取消信号，已停止流水线")
++	}
++
++	// Snapshot per-stage results. Totals cascade: alive counts against input,
++	// media counts against alive, speed counts against filter-passed.
++	aliveOk := Available.Load()
++	mediaDone := MediaDone.Load()
++	filterPassed := FilterPassed.Load()
++	SavePhaseResult(1, aliveOk, uint32(total))
++	SavePhaseResult(2, mediaDone, aliveOk)
++	if hasSpeedTest {
++		SavePhaseResult(3, SpeedOk.Load(), filterPassed)
++	}
++
++	// Flatten in subscription order, dropping empty slots.
++	pc.results = make([]Result, 0, finalPassed)
++	for _, r := range out {
++		if r != nil {
++			pc.results = append(pc.results, *r)
++		}
++	}
++
++	if config.GlobalConfig.PrintProgress {
++		done <- true
++	}
++	Phase.Store(0)
++
++	if err := <-dispatch; err != nil {
++		return nil, err
++	}
++	if !limitHit && ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++
++	slog.Info(fmt.Sprintf("存活节点数量: %d", aliveOk))
++	if len(patterns) > 0 {
++		slog.Info(fmt.Sprintf("过滤前节点数量: %d, 过滤后节点数量: %d", mediaDone, filterPassed))
++	} else if hasSpeedTest {
++		slog.Info(fmt.Sprintf("流媒体阶段通过数量: %d", filterPassed))
++	}
++	slog.Info(fmt.Sprintf("可用节点数量: %d", len(pc.results)))
++	slog.Info(fmt.Sprintf("测试总消耗流量: %.3fGB", float64(TotalBytes.Load())/1024/1024/1024))
++
++	pc.checkSubscriptionSuccessRate(totals)
++
++	return pc.results, nil
++}
++
++// ======= Pipeline types =======
++
++// aliveTask is an input proxy plus its original index (for order preservation).
++type aliveTask struct {
++	idx   int
++	proxy map[string]any
++}
++
++// mediaEntry carries an alive-pass proxy into the media stage.
++type mediaEntry struct {
++	idx int
++	a   aliveResult
++}
++
++// pipelineItem flows through filter, speed test, and the collector.
++type pipelineItem struct {
++	idx int
++	r   Result
++}
++
++// ======= Pipeline stages =======
++//
++// The pipeline runs alive / media+filter / speed concurrently, connected
++// by channels. An idx field rides along each item so the collector can
++// restore original subscription order before emitting the final slice.
++//
++// Cancellation: a single context.Context covers the entire pipeline.
++// SuccessLimit causes the collector to cancel it once N passes have been
++// gathered; goroutines then drain their inputs and exit.
++
++// pipelineDispatch feeds proxies into the alive stage. By default it dispatches
++// in subscription order; with shuffle-test-order on, it dispatches in a random
++// permutation so same-airport / multi-protocol nodes don't cluster in one test
++// window. Either way each task carries its original index, so the collector
++// restores subscription order on output regardless of dispatch sequence.
++// Closes out on exit and honours ctx cancellation.
++func pipelineDispatch(ctx context.Context, total int, read func(int) (map[string]any, error), out chan<- aliveTask, priorities ...[]uint8) error {
++	defer close(out)
++
++	order := make([]int, total)
++	for i := range order {
++		order[i] = i
++	}
++	if config.GlobalConfig.ShuffleTestOrder {
++		rand.Shuffle(len(order), func(a, b int) { order[a], order[b] = order[b], order[a] })
++	}
++
++	if len(priorities)>0 && len(priorities[0])==total {order=labPriorityOrder(order,priorities[0])}
++
++	for _, i := range order {
++		if ctx.Err() != nil {
++			return nil
++		}
++		node, err := read(i)
++		if err != nil {
++			return err
++		}
++		select {
++		case <-ctx.Done():
++			return nil
++		case out <- aliveTask{idx: i, proxy: node}:
++		}
++	}
++	return nil
++}
++
++// startAliveWorkers spawns n alive-check workers.
++// Cancellation policy (middle stage): when cancel fires, workers stop
++// pulling new items from their input queue *and* allow in-flight items
++// to be dropped at the send boundary via a ctx-aware select. This
++// prevents items queued at the time of cancel from triggering wasted
++// work in the downstream media / speed stages.
++// Items already classified as "passed speed" never get dropped — see
++// startSpeedWorkers for the asymmetric policy at the last boundary.
++func (pc *ProxyChecker) startAliveWorkers(ctx context.Context, n int, in <-chan aliveTask, out chan<- mediaEntry) *sync.WaitGroup {
++	var wg sync.WaitGroup
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for t := range in {
++				if ctx.Err() != nil {
++					return
++				}
++				r := pc.checkAlive(t.proxy)
++				pc.incrementProgress()
++				if r == nil {
++					continue
++				}
++				pc.incrementAvailable()
++				select {
++				case <-ctx.Done():
++					return
++				case out <- mediaEntry{idx: t.idx, a: *r}:
++				}
++			}
++		}()
++	}
++	return &wg
++}
++
++// startMediaWorkers spawns n media-check workers.
++// checkMedia always produces a Result; the worker applies the filter inline
++// and forwards passing items to speedOut (hasSpeed) or collectOut (!hasSpeed).
++// Cancellation policy:
++//   - hasSpeed: middle stage, ctx-aware select on speedOut (drops on cancel
++//     race so cancel-dropped items don't waste a ~10s speed test)
++//   - !hasSpeed: last stage, unconditional send to collectOut so items
++//     classified as passing the filter are never dropped at the final hop
++func (pc *ProxyChecker) startMediaWorkers(
++	ctx context.Context,
++	n int,
++	in <-chan mediaEntry,
++	speedOut, collectOut chan<- pipelineItem,
++	hasSpeed bool,
++	patterns []*regexp.Regexp,
++) *sync.WaitGroup {
++	var wg sync.WaitGroup
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for entry := range in {
++				if ctx.Err() != nil {
++					return
++				}
++				res := pc.checkMedia(entry.a)
++				MediaDone.Add(1)
++				if res == nil || !MatchesFilter(*res, patterns) {
++					continue
++				}
++				FilterPassed.Add(1)
++				if pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil {
++					if !pc.stats.audit.prepareQuality(res) {
++						// Content/stability failures stay in the alive output
++						// without taking a scarce bandwidth worker.
++						collectOut <- pipelineItem{idx:entry.idx,r:*res}
++						continue
++					}
++				}
++				if hasSpeed {
++					select {
++					case <-ctx.Done():
++						return
++					case speedOut <- pipelineItem{idx: entry.idx, r: *res}:
++					}
++				} else {
++					// last stage — collector always reads collectIn, so the
++					// unconditional send never blocks; guarantees every
++					// filter-passed item ends up in the output.
++					collectOut <- pipelineItem{idx: entry.idx, r: *res}
++				}
++			}
++		}()
++	}
++	return &wg
++}
++
++// startSpeedWorkers spawns n speed-test workers.
++// All eligible items reach the collector. Speed is independent of liveness.
++// ctx.Err is only checked at the top of the loop to avoid starting a
++// fresh ~10s speed test once we've already tripped SuccessLimit.
++//
++// speedTestURL is passed through (captured at pipeline start) so the
++// run stays self-consistent even if the user edits SpeedTestUrl in
++// the config file mid-check.
++func (pc *ProxyChecker) startSpeedWorkers(ctx context.Context, n int, in <-chan pipelineItem, out chan<- pipelineItem, speedTestURL string) *sync.WaitGroup {
++	var wg sync.WaitGroup
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for item := range in {
++				if ctx.Err() != nil {
++					return
++				}
++				pc.checkSpeed(&item.r, speedTestURL)
++				SpeedDone.Add(1)
++				if (pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil && item.r.QualityPassed) ||
++					((pc.stats == nil || pc.stats.audit == nil || pc.stats.audit.quality == nil) && item.r.SpeedMeasured && item.r.Speed >= config.GlobalConfig.MinSpeed) {
++					SpeedOk.Add(1)
++				}
++				out <- item
++			}
++		}()
++	}
++	return &wg
++}
++
++// checkAlive 检测单个代理是否存活
++func (pc *ProxyChecker) checkAlive(proxy map[string]any) *aliveResult {
++	if os.Getenv("SUB_CHECK_SKIP") != "" {
++		return &aliveResult{Proxy: proxy}
++	}
++
++	httpClient := CreateClient(proxy)
++	if httpClient == nil {
++		pc.stats.recordProbe(proxy, "invalid_config")
++		return nil
++	}
++	defer httpClient.Close()
++
++	httpClient.Client.CheckRedirect = func(*http.Request, []*http.Request) error {
++		return http.ErrUseLastResponse
++	}
++	started := time.Now()
++	var alive bool
++	var err error
++	if pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil {
++		err = quality204(httpClient.Client,config.GlobalConfig.AliveTestUrl)
++		alive = err == nil
++	} else { alive,err = platform.CheckAlive(httpClient.Client) }
++	if err != nil {
++		reason := probeFailure(err)
++		pc.stats.recordProbe(proxy, reason)
++		slog.Debug("Не пройдена проверка доступности", "reason", reason)
++		return nil
++	}
++	if !alive {
++		pc.stats.recordProbe(proxy, "http_status")
++		return nil
++	}
++
++	pc.stats.recordProbe(proxy, "")
++	latency := time.Since(started)
++	if pc.stats != nil && pc.stats.audit != nil { pc.stats.audit.latency(proxy, latency) }
++	return &aliveResult{Proxy: proxy, Latency: latency}
++}
++
++// checkSpeed attaches a measurement when the speed test succeeds.
++func (pc *ProxyChecker) checkSpeed(r *Result, speedTestURL string) {
++	if os.Getenv("SUB_CHECK_SKIP") != "" {
++		return
++	}
++
++	if pc.stats != nil && pc.stats.audit != nil && pc.stats.audit.quality != nil {
++		pc.stats.audit.checkQuality(r)
++		return
++	}
++
++	httpClient := CreateClient(r.Proxy)
++	if httpClient == nil {
++		return
++	}
++	defer httpClient.Close()
++
++	if pc.stats != nil && pc.stats.audit != nil {
++		speed, err := auditSpeed(httpClient.Client, speedTestURL)
++		if err == nil { r.Speed = speed; r.SpeedMeasured = true }
++		return
++	}
++	speed, _, err := platform.CheckSpeed(httpClient.Client, Bucket, httpClient.BytesRead, speedTestURL)
++	if err != nil {
++		return
++	}
++
++	r.Speed = speed
++	r.SpeedMeasured = true
++}
++
++// checkMedia 执行流媒体检测和必要的国家查询。
++// 不会丢弃节点,不会修改 proxy["name"];检测结果写入 Result 的结构化字段。
++// Counter updates are owned by the caller (media pipeline worker).
++func (pc *ProxyChecker) checkMedia(a aliveResult) *Result {
++	res := &Result{Proxy: a.Proxy, Latency: a.Latency}
++
++	if os.Getenv("SUB_CHECK_SKIP") != "" {
++		return res
++	}
++
++	httpClient := CreateClient(a.Proxy)
++	if httpClient == nil {
++		return res
++	}
++	defer httpClient.Close()
++
++	res.Country, res.IP = proxyutils.GetProxyCountry(httpClient.Client)
++	if config.GlobalConfig.MediaCheck {
++		mediaTimeout := config.GlobalConfig.MediaCheckTimeout
++		if mediaTimeout <= 0 {
++			mediaTimeout = 10
++		}
++		mediaClient := &http.Client{
++			Transport: httpClient.Client.Transport,
++			Timeout:   time.Duration(mediaTimeout) * time.Second,
++		}
++
++		// 并行检测所有平台
++		var mediaWg sync.WaitGroup
++		for _, plat := range config.GlobalConfig.Platforms {
++			switch plat {
++			case "openai":
++				mediaWg.Add(1)
++				go func() {
++					defer mediaWg.Done()
++					res.Openai = platform.CheckOpenAI(mediaClient)
++				}()
++			case "youtube":
++				mediaWg.Add(1)
++				go func() {
++					defer mediaWg.Done()
++					if region, _ := platform.CheckYoutube(mediaClient); region != "" {
++						res.Youtube = region
++					}
++				}()
++			case "netflix":
++				mediaWg.Add(1)
++				go func() {
++					defer mediaWg.Done()
++					nf, _ := platform.CheckNetflix(mediaClient)
++					res.Netflix = nf
++				}()
++			case "disney":
++				mediaWg.Add(1)
++				go func() {
++					defer mediaWg.Done()
++					d, _ := platform.CheckDisney(mediaClient)
++					res.Disney = d
++				}()
++			case "gemini":
++				mediaWg.Add(1)
++				go func() {
++					defer mediaWg.Done()
++					if region, _ := platform.CheckGemini(mediaClient); region != "" {
++						res.Gemini = region
++					}
++				}()
++			case "claude":
++				mediaWg.Add(1)
++				go func() {
++					defer mediaWg.Done()
++					if region, _ := platform.CheckClaude(mediaClient); region != "" {
++						res.Claude = region
++					}
++				}()
++			case "spotify":
++				mediaWg.Add(1)
++				go func() {
++					defer mediaWg.Done()
++					if region, _ := platform.CheckSpotify(mediaClient); region != "" {
++						res.Spotify = region
++					}
++				}()
++			case "iprisk":
++				mediaWg.Add(1)
++				go func() {
++					defer mediaWg.Done()
++					if res.IP == "" {
++						return
++					}
++					risk, err := platform.CheckIPRisk(mediaClient, res.IP)
++					if err == nil {
++						res.IPRisk = risk
++					} else {
++						slog.Debug("Не удалось проверить ограничения выходного IP")
++					}
++				}()
++			case "tiktok":
++				mediaWg.Add(1)
++				go func() {
++					defer mediaWg.Done()
++					if region, _ := platform.CheckTikTok(mediaClient); region != "" {
++						res.TikTok = region
++					}
++				}()
++			}
++		}
++		mediaWg.Wait()
++	}
++
++	return res
++}
++
++// pauseProgress 暂停进度条并换行，确保后续日志不会与进度条混在一行
++func pauseProgress() {
++	progressPaused.Store(true)
++	time.Sleep(150 * time.Millisecond) // 等待进度条goroutine停止输出
++	if progressRendered.Load() {
++		fmt.Println()                 // 仅在进度条实际输出过时才换行
++		progressRendered.Store(false) // 标记换行已收尾,避免后续 done 信号重复换行
++	}
++}
++
++// resumeProgress 恢复进度条显示
++func resumeProgress() {
++	progressRendered.Store(false)
++	progressPaused.Store(false)
++}
++
++// 辅助方法
++func (pc *ProxyChecker) incrementProgress() {
++	atomic.AddInt32(&pc.progress, 1)
++	Progress.Add(1)
++}
++
++func (pc *ProxyChecker) incrementAvailable() {
++	atomic.AddInt32(&pc.available, 1)
++	Available.Add(1)
++}
++
++func (pc *ProxyChecker) resetPhaseCounters(count int) {
++	// Cancellation is scoped per-phase via installPhaseCancel, no reset needed here.
++	pc.proxyCount = count
++	atomic.StoreInt32(&pc.progress, 0)
++	atomic.StoreInt32(&pc.available, 0)
++	Progress.Store(0)
++	Available.Store(0)
++	ProxyCount.Store(uint32(count))
++
++	// Reset downstream pipeline counters as well so a fresh run doesn't
++	// inherit totals from a previous one (affects both the web admin UI
++	// and the three-line CLI progress renderer).
++	MediaDone.Store(0)
++	FilterPassed.Store(0)
++	SpeedDone.Store(0)
++	SpeedOk.Store(0)
++}
++
++// checkSubscriptionSuccessRate 检查订阅成功率并发出警告
++func (pc *ProxyChecker) checkSubscriptionSuccessRate(totals map[string]int) {
++	// 统计每个订阅的节点总数和成功数
++	subStats := make(map[string]struct {
++		total   int
++		success int
++	})
++
++	for source, count := range totals {
++		stats := subStats[source]
++		stats.total = count
++		subStats[source] = stats
++	}
++
++	// 统计成功节点的订阅来源
++	for i := range pc.results {
++		result := &pc.results[i]
++		if result.Proxy != nil {
++			if subUrl, ok := result.Proxy["sub_url"].(string); ok {
++				stats := subStats[subUrl]
++				stats.success++
++				subStats[subUrl] = stats
++				result.SourceID = sourceID(subUrl)
++			}
++			delete(result.Proxy, "sub_url")
++			// 可以保持127.0.0.1:8199/sub/all.yaml中的节点tag
++			if subTag, ok := result.Proxy["sub_tag"].(string); ok {
++				if subTag == "" {
++					delete(result.Proxy, "sub_tag")
++				}
++			}
++		}
++	}
++
++	if pc.stats != nil {
++		pc.stats.Sources = make(map[string]SourceCounts, len(subStats))
++	}
++	for subUrl, stats := range subStats {
++		if pc.stats != nil {
++			pc.stats.Sources[sourceID(subUrl)] = SourceCounts{Unique: stats.total, Usable: stats.success}
++		}
++		if stats.total > 0 {
++			successRate := float32(stats.success) / float32(stats.total)
++
++			// 如果成功率低于x，发出警告
++			if successRate < config.GlobalConfig.SuccessRate {
++				slog.Warn("Низкая доля рабочих узлов", "source_id", sourceID(subUrl),
++					"总节点数", stats.total,
++					"成功节点数", stats.success,
++					"成功占比", fmt.Sprintf("%.2f%%", successRate*100))
++			} else {
++				slog.Debug("Статистика подписки", "source_id", sourceID(subUrl),
++					"总节点数", stats.total,
++					"成功节点数", stats.success,
++					"成功占比", fmt.Sprintf("%.2f%%", successRate*100))
++			}
++		}
++	}
++}
++
++func sourceID(rawURL string) string {
++	sum := sha256.Sum256([]byte(rawURL))
++	return fmt.Sprintf("%x", sum[:12])
++}
++
++func probeFailure(err error) string {
++	var dns *net.DNSError
++	switch {
++	case errors.As(err, &dns):
++		return "dns"
++	case errors.Is(err, context.DeadlineExceeded):
++		return "timeout"
++	case errors.Is(err, syscall.ECONNREFUSED):
++		return "connection_refused"
++	case errors.Is(err, syscall.ECONNRESET):
++		return "connection_reset"
++	case errors.Is(err, io.EOF):
++		return "eof"
++	}
++	detail := err.Error()
++	switch {
++	case strings.Contains(detail, "unexpected HTTP status:"):
++		return "http_status"
++	case strings.Contains(detail, "tls:") || strings.Contains(detail, "x509:"):
++		return "tls"
++	default:
++		return "connection"
++	}
++}
++
++// statsConn wraps net.Conn to count bytes read and apply rate limiting
++type statsConn struct {
++	net.Conn
++	bytesRead *uint64
++	bucket    *ratelimit.Bucket
++}
++
++func (c *statsConn) Read(b []byte) (n int, err error) {
++	// 速度限制（全局）
++	if c.bucket != nil {
++		c.bucket.Wait(int64(len(b)))
++	}
++
++	n, err = c.Conn.Read(b)
++	atomic.AddUint64(c.bytesRead, uint64(n))
++
++	return n, err
++}
++
++// CreateClient creates and returns an http.Client with a Close function
++type ProxyClient struct {
++	*http.Client
++	proxy     constant.Proxy
++	BytesRead *uint64
++
++	ctx    context.Context // done on Close, stops watchdog
++	cancel context.CancelFunc
++}
++
++func CreateClient(mapping map[string]any) *ProxyClient {
++	proxy, err := adapter.ParseProxy(mapping)
++	if err != nil {
++		reason := "invalid_configuration"
++		switch {
++		case strings.Contains(err.Error(), "unknown method"):
++			reason = "unknown_cipher"
++		case strings.Contains(err.Error(), "REALITY requires TLS"):
++			reason = "reality_without_tls"
++		}
++		slog.Debug("Не удалось создать клиент Mihomo", "type", mapping["type"], "reason", reason)
++		return nil
++	}
++
++	var bytesRead uint64
++	baseTransport := &http.Transport{
++		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
++			host, port, err := net.SplitHostPort(addr)
++			if err != nil {
++				return nil, err
++			}
++			var u16Port uint16
++			if port, err := strconv.ParseUint(port, 10, 16); err == nil {
++				u16Port = uint16(port)
++			}
++			conn, err := proxy.DialContext(ctx, &constant.Metadata{
++				Host:    host,
++				DstPort: u16Port,
++			})
++			if err != nil {
++				return nil, err
++			}
++			return &statsConn{
++				Conn:      conn,
++				bytesRead: &bytesRead,
++				bucket:    Bucket,
++			}, nil
++		},
++		DisableKeepAlives: true,
++	}
++
++	ctx, cancel := context.WithCancel(context.Background())
++	pc := &ProxyClient{
++		Client: &http.Client{
++			Timeout:   time.Duration(config.GlobalConfig.Timeout) * time.Millisecond,
++			Transport: baseTransport,
++		},
++		proxy:     proxy,
++		BytesRead: &bytesRead,
++		ctx:       ctx,
++		cancel:    cancel,
++	}
++	go pc.watchdog(mapping["name"], clientLifetime())
++	return pc
++}
++
++// clientLifetime is a hang backstop, not a request timeout:
++// 10x the largest per-request timeout, at least 10 minutes.
++func clientLifetime() time.Duration {
++	d := time.Duration(config.GlobalConfig.Timeout) * time.Millisecond
++	d = max(d, time.Duration(config.GlobalConfig.MediaCheckTimeout)*time.Second)
++	d = max(d, time.Duration(config.GlobalConfig.DownloadTimeout)*time.Second)
++	return max(10*d, 10*time.Minute)
++}
++
++// watchdog closes the proxy every second after lifetime until Close is called.
++// Some transports ignore request timeouts (e.g. mihomo gun stuck in initOnce)
++// and gun rebuilds its transport after Close, so one Close is not enough.
++func (pc *ProxyClient) watchdog(name any, lifetime time.Duration) {
++	timer := time.NewTimer(lifetime)
++	defer timer.Stop()
++	select {
++	case <-pc.ctx.Done():
++		return
++	case <-timer.C:
++	}
++
++	slog.Warn("节点检测超时仍未结束，强制关闭底层连接", "proxy", name)
++	ticker := time.NewTicker(time.Second)
++	defer ticker.Stop()
++	for {
++		pc.proxy.Close()
++		select {
++		case <-pc.ctx.Done():
++			return
++		case <-ticker.C:
++		}
++	}
++}
++
++// Close closes the proxy client and cleans up resources
++// 防止底层库有一些泄露，所以这里手动关闭
++func (pc *ProxyClient) Close() {
++	if pc.cancel != nil {
++		pc.cancel()
++	}
++
++	if pc.Client != nil {
++		pc.Client.CloseIdleConnections()
++	}
++
++	// 即使这里不关闭，底层GC的时候也会自动关闭
++	// 这里及时的关闭，方便内存回收
++	// 某些底层传输协议的 Close 可能阻塞，超时后放弃等待交由 GC 回收
++	if pc.proxy != nil {
++		proxy := pc.proxy
++		done := make(chan struct{})
++		go func() {
++			proxy.Close()
++			close(done)
++		}()
++		select {
++		case <-done:
++		case <-time.After(5 * time.Second):
++			slog.Debug(fmt.Sprintf("关闭代理连接超时，交由GC回收: %v", proxy))
++		}
++	}
++	pc.Client = nil
++
++	if pc.BytesRead != nil {
++		TotalBytes.Add(atomic.LoadUint64(pc.BytesRead))
++	}
++}
+diff --git a/check/source_audit.go b/check/source_audit.go
+--- a/check/source_audit.go
++++ b/check/source_audit.go
+@@ -1,318 +1,320 @@
+-package check
+-
+-import (
+-	"encoding/csv"
+-	"encoding/hex"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+-	"net/http"
+-	"net/url"
+-	"os"
+-	"path/filepath"
+-	"sort"
+-	"strconv"
+-	"strings"
+-	"sync"
+-	"time"
+-
+-	"github.com/beck-8/subs-check/config"
+-	proxyutils "github.com/beck-8/subs-check/proxy"
+-)
+-
+-type auditSource struct {
+-	url, status string
+-	parsed int
+-}
+-type auditNode struct {
+-	protocol, network, server, port string
+-	sources map[string]struct{}
+-	checked, alive, measured bool
+-	reason string
+-	latency int64
+-	speed int
+-}
+-type sourceAudit struct {
+-	dir string
+-	start time.Time
+-	mu sync.Mutex
+-	sources map[string]*auditSource
+-	nodes map[string]*auditNode
+-	unidentified int
+-	previousFailures map[string]struct{}
+-	control *LabControl
+-	quality *qualitySettings
+-	qualityResults map[string]qualityOutcome
+-	store *labStore
+-	storeErr error
+-}
+-
+-func newSourceAudit(base string) (*sourceAudit, error) {
+-	if base == "" { return nil, nil }
+-	previous, err := loadPreviousFailures(os.Getenv("SUB_CHECK_HISTORY_DIR"), time.Now())
+-	if err != nil { return nil, err }
+-	control,err:=ReadLabControl()
+-	if err!=nil{return nil,err}
+-	quality:=control.Quality
+-	if err := os.MkdirAll(base, 0700); err != nil { return nil, err }
+-	dir, err := os.MkdirTemp(base, "run-"+time.Now().UTC().Format("20060102-150405")+"-")
+-	if err != nil { return nil, err }
+-	store,err:=openLabStore(base,control,filepath.Base(dir))
+-	if err!=nil{return nil,err}
+-	return &sourceAudit{store:store,dir:dir, start:time.Now(), sources:map[string]*auditSource{}, nodes:map[string]*auditNode{}, previousFailures:previous, control:control, quality:quality, qualityResults:map[string]qualityOutcome{}}, nil
+-}
+-
+-func (a *sourceAudit) source(raw, status string, count int) {
+-	if a == nil { return }
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	id := sourceID(raw)
+-	display := raw
+-	if u, err := url.Parse(raw); err == nil {
+-		u.User = nil
+-		u.Fragment = ""
+-		if u.RawQuery != "" { u.RawQuery = ""; u.ForceQuery = false; display = u.String()+" [query omitted]" } else { display = u.String() }
+-	}
+-	a.sources[id] = &auditSource{url:display, status:status, parsed:count}
+-}
+-
+-func auditField(v any) string {
+-	if v == nil { return "" }
+-	return fmt.Sprint(v)
+-}
+-
+-func (a *sourceAudit) add(p map[string]any) {
+-	server, _ := p["server"].(string)
+-	id := proxyutils.ConfigID(p)
+-	if server == "" || id == "" { a.unidentified++; return }
+-	raw, _ := p["sub_url"].(string)
+-	sid := sourceID(raw)
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	if a.sources[sid] == nil { a.sources[sid] = &auditSource{status:"history_or_unknown"} }
+-	n := a.nodes[id]
+-	if n == nil {
+-		n = &auditNode{protocol:auditField(p["type"]), network:auditField(p["network"]), server:server, port:auditField(p["port"]), sources:map[string]struct{}{}}
+-		a.nodes[id] = n
+-	}
+-	n.sources[sid] = struct{}{}
+-}
+-
+-// A previous failure is a scheduling decision, not a fresh test result.
+-// A previous successful node must always be rechecked.
+-func (a *sourceAudit) deferPreviousFailure(p map[string]any) bool {
+-	if a == nil || (a.control!=nil && a.control.ForceFull) { return false }
+-	id := proxyutils.ConfigID(p)
+-	_,old:=a.previousFailures[id]
+-	deferIt:=old
+-	if a.store!=nil {
+-		due,known,e:=a.store.due(id,time.Now())
+-		if e!=nil{a.rememberStoreError(e);return false}
+-		if known{deferIt=!due}
+-	}
+-	if !deferIt{return false}
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	n := a.nodes[id]
+-	if n == nil { return false }
+-	n.reason = "deferred_previous_failure"
+-	return true
+-}
+-
+-// Import one fully checked round from the same lab/network. Reports with
+-// unidentified input records are allowed only if every identified row was checked.
+-// Expired history fails open (all candidates are tested).
+-func loadPreviousFailures(dir string, now time.Time) (map[string]struct{}, error) {
+-	if dir == "" { return nil, nil }
+-	data, err := os.ReadFile(filepath.Join(dir,"status.json"))
+-	if err != nil { return nil, err }
+-	var s struct {
+-		Finished time.Time `json:"finished"`
+-		Unique int `json:"unique"`
+-		Checked int `json:"checked"`
+-		Alive int `json:"alive"`
+-	}
+-	if err := json.Unmarshal(data,&s); err != nil { return nil, err }
+-	if s.Finished.IsZero() || s.Finished.After(now.Add(5*time.Minute)) || s.Unique <= 0 || s.Checked != s.Unique || s.Alive < 0 || s.Alive > s.Checked {
+-		return nil, fmt.Errorf("history is not a fully checked identified round")
+-	}
+-	if now.Sub(s.Finished) > 24*time.Hour { return nil,nil }
+-	f,err:=os.Open(filepath.Join(dir,"nodes.csv"))
+-	if err!=nil{return nil,err}
+-	defer f.Close()
+-	r:=csv.NewReader(f)
+-	header,err:=r.Read()
+-	if err!=nil{return nil,err}
+-	if len(header)<8 || strings.TrimPrefix(header[0],"\ufeff")!="config_id" || header[5]!="checked" || header[6]!="alive" || header[7]!="reason" {
+-		return nil,fmt.Errorf("invalid history CSV header")
+-	}
+-	seen:=make(map[string]struct{},s.Unique)
+-	failed:=make(map[string]struct{},s.Checked-s.Alive)
+-	alive:=0
+-	for {
+-		row,err:=r.Read()
+-		if err==io.EOF{break}
+-		if err!=nil{return nil,err}
+-		id:=row[0]
+-		if _,err:=hex.DecodeString(id); len(id)!=64 || err!=nil || row[5]!="true" { return nil,fmt.Errorf("invalid history row") }
+-		if _,ok:=seen[id];ok{return nil,fmt.Errorf("duplicate history ID")}
+-		seen[id]=struct{}{}
+-		switch row[6] {
+-		case "true": alive++
+-		case "false":
+-			if row[7]=="" || row[7]=="deferred_previous_failure" {return nil,fmt.Errorf("missing historical failure")}
+-			failed[id]=struct{}{}
+-		default:return nil,fmt.Errorf("invalid history result")
+-		}
+-	}
+-	if len(seen)!=s.Unique || alive!=s.Alive {return nil,fmt.Errorf("history counts mismatch")}
+-	return failed,nil
+-}
+-
+-func (a *sourceAudit) probe(p map[string]any, failure string) {
+-	id := proxyutils.ConfigID(p)
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	if n := a.nodes[id]; n != nil { n.checked = true; n.alive = failure == ""; n.reason = failure }
+-	if a.store!=nil{if e:=a.store.probe(id,p,failure,time.Now());e!=nil&&a.storeErr==nil{a.storeErr=e}}
+-}
+-
+-func (a *sourceAudit) latency(p map[string]any, d time.Duration) {
+-	id := proxyutils.ConfigID(p)
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	if n := a.nodes[id]; n != nil { n.latency = d.Milliseconds() }
+-	if a.store!=nil{if e:=a.store.latency(id,d.Milliseconds());e!=nil&&a.storeErr==nil{a.storeErr=e}}
+-}
+-
+-func (n *auditNode) fast() bool { return n.alive && n.measured && n.speed >= 250 && n.latency <= 1500 }
+-
+-func auditSpeed(client *http.Client, target string) (int, error) {
+-	u, err := url.Parse(target)
+-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil { return 0, fmt.Errorf("invalid HTTPS speed URL") }
+-	expected := int64(config.GlobalConfig.DownloadMB) << 20
+-	if expected <= 0 || expected > 32<<20 { return 0, fmt.Errorf("invalid speed payload size") }
+-	timeout := time.Duration(config.GlobalConfig.DownloadTimeout)*time.Second
+-	if timeout <= 0 { timeout = 15*time.Second }
+-	c := *client
+-	c.Timeout = timeout
+-	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+-	req, err := http.NewRequest(http.MethodGet, target, nil)
+-	if err != nil { return 0, err }
+-	req.Header.Set("Accept-Encoding", "identity")
+-	start := time.Now()
+-	resp, err := c.Do(req)
+-	if err != nil { return 0, err }
+-	defer resp.Body.Close()
+-	if resp.StatusCode != http.StatusOK { return 0, fmt.Errorf("unexpected speed HTTP status: %d", resp.StatusCode) }
+-	if resp.ContentLength >= 0 && resp.ContentLength != expected { return 0, fmt.Errorf("unexpected content length") }
+-	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, expected+1))
+-	if err != nil || n != expected { return 0, fmt.Errorf("incomplete or unexpected speed payload") }
+-	return int(float64(n)/1024/time.Since(start).Seconds()), nil
+-}
+-
+-type auditCounts struct { unique, checked, alive, measured, fast, exclusiveAlive, exclusiveFast int }
+-
+-func auditSafe(s string) string {
+-	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
+-	t := strings.TrimSpace(s)
+-	if t != "" && strings.ContainsRune("=+-@", rune(t[0])) { return "'"+s }
+-	return s
+-}
+-
+-func writeAuditCSV(path string, header []string, emit func(func([]string) error) error) error {
+-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+-	if err != nil { return err }
+-	defer f.Close()
+-	if _, err := f.WriteString("\ufeff"); err != nil { return err }
+-	w := csv.NewWriter(f)
+-	if err := w.Write(header); err != nil { return err }
+-	err = emit(func(row []string) error {
+-		for i := range row { row[i] = auditSafe(row[i]) }
+-		return w.Write(row)
+-	})
+-	w.Flush()
+-	if err != nil { return err }
+-	if err := w.Error(); err != nil { return err }
+-	return f.Close()
+-}
+-
+-func (a *sourceAudit) rememberStoreError(e error){a.mu.Lock();defer a.mu.Unlock();if a.storeErr==nil{a.storeErr=e}}
+-func (a *sourceAudit) finish(results []Result, roundErr error) error {
+-	if a.store!=nil{defer a.store.close();if e:=a.store.memberships(a.nodes,a.sources);e!=nil&&a.storeErr==nil{a.storeErr=e}}
+-	if a.storeErr!=nil{return fmt.Errorf("persistent result storage: %w",a.storeErr)}
+-	for _, r := range results {
+-		if n := a.nodes[proxyutils.ConfigID(r.Proxy)]; n != nil {
+-			n.latency = r.Latency.Milliseconds()
+-			n.measured, n.speed = r.SpeedMeasured, r.Speed
+-		}
+-	}
+-	counts := map[string]*auditCounts{}
+-	for sid := range a.sources { counts[sid] = &auditCounts{} }
+-	ids := make([]string,0,len(a.nodes))
+-	checked, alive, measured, fast, deferred := 0,0,0,0,0
+-	failures:=map[string]int{}
+-	protocols:=map[string]*[3]int{}
+-	latencyHistogram:=make([]int,6)
+-	sourceStatus:=map[string]int{}
+-	parsed:=0
+-	for _,s:=range a.sources{sourceStatus[s.status]++;parsed+=s.parsed}
+-	for id,n := range a.nodes {
+-		ids = append(ids,id)
+-		if n.checked { checked++ } else if n.reason=="deferred_previous_failure" { deferred++ }
+-		proto:=n.protocol;if proto==""{proto="unknown"}
+-		pc:=protocols[proto];if pc==nil{pc=&[3]int{};protocols[proto]=pc}
+-		if n.checked{pc[0]++;if !n.alive{failures[n.reason]++}}else if n.reason=="deferred_previous_failure"{pc[2]++}
+-		if n.alive { alive++;pc[1]++;idx:=0;for _,v:=range []int64{250,500,1000,2000,5000}{if n.latency>=v{idx++}};latencyHistogram[idx]++ }
+-		if n.measured { measured++ }
+-		if n.fast() { fast++ }
+-		for sid := range n.sources {
+-			c := counts[sid]; c.unique++
+-			if n.checked { c.checked++ }
+-			if n.alive { c.alive++; if len(n.sources)==1 { c.exclusiveAlive++ } }
+-			if n.measured { c.measured++ }
+-			if n.fast() { c.fast++; if len(n.sources)==1 { c.exclusiveFast++ } }
+-		}
+-	}
+-	sort.Strings(ids)
+-	sids := make([]string,0,len(counts))
+-	for sid := range counts { sids=append(sids,sid) }
+-	sort.Slice(sids,func(i,j int)bool{
+-		x,y:=counts[sids[i]],counts[sids[j]]
+-		if x.exclusiveFast!=y.exclusiveFast { return x.exclusiveFast>y.exclusiveFast }
+-		if x.exclusiveAlive!=y.exclusiveAlive { return x.exclusiveAlive>y.exclusiveAlive }
+-		if x.alive!=y.alive { return x.alive>y.alive }
+-		return sids[i]<sids[j]
+-	})
+-	atoi:=strconv.Itoa
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"sources.csv"),[]string{"source_id","url","status","parsed","unique","checked","alive","alive_percent","speed_measured","fast","exclusive_alive","exclusive_fast"},func(write func([]string)error)error{
+-		for _,sid:=range sids{
+-			s,c:=a.sources[sid],counts[sid]
+-			pct:=""
+-			if c.checked>0 { pct=fmt.Sprintf("%.2f",100*float64(c.alive)/float64(c.checked)) }
+-			if err:=write([]string{sid,s.url,s.status,atoi(s.parsed),atoi(c.unique),atoi(c.checked),atoi(c.alive),pct,atoi(c.measured),atoi(c.fast),atoi(c.exclusiveAlive),atoi(c.exclusiveFast)});err!=nil{return err}
+-		}
+-		return nil
+-	});err!=nil{return err}
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"nodes.csv"),[]string{"config_id","protocol","transport","server","port","checked","alive","reason","latency_ms","speed_KiB_s","speed_measured","fast","source_count"},func(write func([]string)error)error{
+-		for _,id:=range ids{
+-			n:=a.nodes[id];lat,speed:="",""
+-			if n.alive{lat=strconv.FormatInt(n.latency,10)}
+-			if n.measured{speed=atoi(n.speed)}
+-			if err:=write([]string{id,n.protocol,n.network,n.server,n.port,strconv.FormatBool(n.checked),strconv.FormatBool(n.alive),n.reason,lat,speed,strconv.FormatBool(n.measured),strconv.FormatBool(n.fast()),atoi(len(n.sources))});err!=nil{return err}
+-		}
+-		return nil
+-	});err!=nil{return err}
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"memberships.csv"),[]string{"config_id","source_id"},func(write func([]string)error)error{
+-		for _,id:=range ids{for sid:=range a.nodes[id].sources{if err:=write([]string{id,sid});err!=nil{return err}}}
+-		return nil
+-	});err!=nil{return err}
+-	if a.quality != nil {
+-		if err := a.writeQuality(results,roundErr==nil && checked+deferred==len(ids)); err != nil { return err }
+-	}
+-	state:="complete"
+-	if roundErr!=nil || checked+deferred!=len(ids) || a.unidentified!=0 { state="incomplete" }
+-	data,err:=json.MarshalIndent(map[string]any{"state":state,"started":a.start,"finished":time.Now(),"sources":len(sids),"unique":len(ids),"checked":checked,"deferred_previous_failure":deferred,"alive":alive,"speed_measured":measured,"fast":fast,"unidentified":a.unidentified,"fast_min_KiB_s":250,"fast_max_latency_ms":1500,"parsed":parsed,"failure_reasons":failures,"protocols":protocols,"latency_histogram":latencyHistogram,"source_status":sourceStatus},"","  ")
+-	if err!=nil{return err}
+-	return os.WriteFile(filepath.Join(a.dir,"status.json"),data,0600)
+-}
++package check
++
++import (
++	"encoding/csv"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++	proxyutils "github.com/beck-8/subs-check/proxy"
++)
++
++type auditSource struct {
++	url, status string
++	parsed int
++}
++type auditNode struct {
++	protocol, network, server, port string
++	sources map[string]struct{}
++	checked, alive, measured bool
++	reason string
++	latency int64
++	speed int
++	priority uint8
++}
++type sourceAudit struct {
++	dir string
++	start time.Time
++	mu sync.Mutex
++	sources map[string]*auditSource
++	nodes map[string]*auditNode
++	unidentified int
++	previousFailures map[string]struct{}
++	control *LabControl
++	quality *qualitySettings
++	qualityResults map[string]qualityOutcome
++	store *labStore
++	storeErr error
++}
++
++func newSourceAudit(base string) (*sourceAudit, error) {
++	if base == "" { return nil, nil }
++	previous, err := loadPreviousFailures(os.Getenv("SUB_CHECK_HISTORY_DIR"), time.Now())
++	if err != nil { return nil, err }
++	control,err:=ReadLabControl()
++	if err!=nil{return nil,err}
++	quality:=control.Quality
++	if err := os.MkdirAll(base, 0700); err != nil { return nil, err }
++	dir, err := os.MkdirTemp(base, "run-"+time.Now().UTC().Format("20060102-150405")+"-")
++	if err != nil { return nil, err }
++	store,err:=openLabStore(base,control,filepath.Base(dir))
++	if err!=nil{return nil,err}
++	return &sourceAudit{store:store,dir:dir, start:time.Now(), sources:map[string]*auditSource{}, nodes:map[string]*auditNode{}, previousFailures:previous, control:control, quality:quality, qualityResults:map[string]qualityOutcome{}}, nil
++}
++
++func (a *sourceAudit) source(raw, status string, count int) {
++	if a == nil { return }
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	id := sourceID(raw)
++	display := raw
++	if u, err := url.Parse(raw); err == nil {
++		u.User = nil
++		u.Fragment = ""
++		if u.RawQuery != "" { u.RawQuery = ""; u.ForceQuery = false; display = u.String()+" [query omitted]" } else { display = u.String() }
++	}
++	a.sources[id] = &auditSource{url:display, status:status, parsed:count}
++}
++
++func auditField(v any) string {
++	if v == nil { return "" }
++	return fmt.Sprint(v)
++}
++
++func (a *sourceAudit) add(p map[string]any) {
++	server, _ := p["server"].(string)
++	id := proxyutils.ConfigID(p)
++	if server == "" || id == "" { a.unidentified++; return }
++	raw, _ := p["sub_url"].(string)
++	sid := sourceID(raw)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if a.sources[sid] == nil { a.sources[sid] = &auditSource{status:"history_or_unknown"} }
++	n := a.nodes[id]
++	if n == nil {
++		n = &auditNode{protocol:auditField(p["type"]), network:auditField(p["network"]), server:server, port:auditField(p["port"]), sources:map[string]struct{}{}}
++		a.nodes[id] = n
++	}
++	n.sources[sid] = struct{}{}
++}
++
++// A previous failure is a scheduling decision, not a fresh test result.
++// A previous successful node must always be rechecked.
++func (a *sourceAudit) deferPreviousFailure(p map[string]any) bool {
++	if a == nil { return false }
++	id := proxyutils.ConfigID(p)
++	_,old:=a.previousFailures[id]
++	deferIt:=old
++	if a.store!=nil {
++		due,known,priority,e:=a.store.classify(id,time.Now())
++		if e!=nil{a.rememberStoreError(e);return false}
++		if n:=a.nodes[id];n!=nil{n.priority=priority}
++		if known{deferIt=!due}
++	}
++	if !deferIt||(a.control!=nil&&a.control.ForceFull){return false}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	n := a.nodes[id]
++	if n == nil { return false }
++	n.reason = "deferred_previous_failure"
++	return true
++}
++
++// Import one fully checked round from the same lab/network. Reports with
++// unidentified input records are allowed only if every identified row was checked.
++// Expired history fails open (all candidates are tested).
++func loadPreviousFailures(dir string, now time.Time) (map[string]struct{}, error) {
++	if dir == "" { return nil, nil }
++	data, err := os.ReadFile(filepath.Join(dir,"status.json"))
++	if err != nil { return nil, err }
++	var s struct {
++		Finished time.Time `json:"finished"`
++		Unique int `json:"unique"`
++		Checked int `json:"checked"`
++		Alive int `json:"alive"`
++	}
++	if err := json.Unmarshal(data,&s); err != nil { return nil, err }
++	if s.Finished.IsZero() || s.Finished.After(now.Add(5*time.Minute)) || s.Unique <= 0 || s.Checked != s.Unique || s.Alive < 0 || s.Alive > s.Checked {
++		return nil, fmt.Errorf("history is not a fully checked identified round")
++	}
++	if now.Sub(s.Finished) > 24*time.Hour { return nil,nil }
++	f,err:=os.Open(filepath.Join(dir,"nodes.csv"))
++	if err!=nil{return nil,err}
++	defer f.Close()
++	r:=csv.NewReader(f)
++	header,err:=r.Read()
++	if err!=nil{return nil,err}
++	if len(header)<8 || strings.TrimPrefix(header[0],"\ufeff")!="config_id" || header[5]!="checked" || header[6]!="alive" || header[7]!="reason" {
++		return nil,fmt.Errorf("invalid history CSV header")
++	}
++	seen:=make(map[string]struct{},s.Unique)
++	failed:=make(map[string]struct{},s.Checked-s.Alive)
++	alive:=0
++	for {
++		row,err:=r.Read()
++		if err==io.EOF{break}
++		if err!=nil{return nil,err}
++		id:=row[0]
++		if _,err:=hex.DecodeString(id); len(id)!=64 || err!=nil || row[5]!="true" { return nil,fmt.Errorf("invalid history row") }
++		if _,ok:=seen[id];ok{return nil,fmt.Errorf("duplicate history ID")}
++		seen[id]=struct{}{}
++		switch row[6] {
++		case "true": alive++
++		case "false":
++			if row[7]=="" || row[7]=="deferred_previous_failure" {return nil,fmt.Errorf("missing historical failure")}
++			failed[id]=struct{}{}
++		default:return nil,fmt.Errorf("invalid history result")
++		}
++	}
++	if len(seen)!=s.Unique || alive!=s.Alive {return nil,fmt.Errorf("history counts mismatch")}
++	return failed,nil
++}
++
++func (a *sourceAudit) probe(p map[string]any, failure string) {
++	id := proxyutils.ConfigID(p)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if n := a.nodes[id]; n != nil { n.checked = true; n.alive = failure == ""; n.reason = failure }
++	if a.store!=nil{if e:=a.store.probe(id,p,failure,time.Now());e!=nil&&a.storeErr==nil{a.storeErr=e}}
++}
++
++func (a *sourceAudit) latency(p map[string]any, d time.Duration) {
++	id := proxyutils.ConfigID(p)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if n := a.nodes[id]; n != nil { n.latency = d.Milliseconds() }
++	if a.store!=nil{if e:=a.store.latency(id,d.Milliseconds());e!=nil&&a.storeErr==nil{a.storeErr=e}}
++}
++
++func (n *auditNode) fast() bool { return n.alive && n.measured && n.speed >= 250 && n.latency <= 1500 }
++
++func auditSpeed(client *http.Client, target string) (int, error) {
++	u, err := url.Parse(target)
++	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil { return 0, fmt.Errorf("invalid HTTPS speed URL") }
++	expected := int64(config.GlobalConfig.DownloadMB) << 20
++	if expected <= 0 || expected > 32<<20 { return 0, fmt.Errorf("invalid speed payload size") }
++	timeout := time.Duration(config.GlobalConfig.DownloadTimeout)*time.Second
++	if timeout <= 0 { timeout = 15*time.Second }
++	c := *client
++	c.Timeout = timeout
++	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	req, err := http.NewRequest(http.MethodGet, target, nil)
++	if err != nil { return 0, err }
++	req.Header.Set("Accept-Encoding", "identity")
++	start := time.Now()
++	resp, err := c.Do(req)
++	if err != nil { return 0, err }
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK { return 0, fmt.Errorf("unexpected speed HTTP status: %d", resp.StatusCode) }
++	if resp.ContentLength >= 0 && resp.ContentLength != expected { return 0, fmt.Errorf("unexpected content length") }
++	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, expected+1))
++	if err != nil || n != expected { return 0, fmt.Errorf("incomplete or unexpected speed payload") }
++	return int(float64(n)/1024/time.Since(start).Seconds()), nil
++}
++
++type auditCounts struct { unique, checked, alive, measured, fast, exclusiveAlive, exclusiveFast int }
++
++func auditSafe(s string) string {
++	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
++	t := strings.TrimSpace(s)
++	if t != "" && strings.ContainsRune("=+-@", rune(t[0])) { return "'"+s }
++	return s
++}
++
++func writeAuditCSV(path string, header []string, emit func(func([]string) error) error) error {
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++	if err != nil { return err }
++	defer f.Close()
++	if _, err := f.WriteString("\ufeff"); err != nil { return err }
++	w := csv.NewWriter(f)
++	if err := w.Write(header); err != nil { return err }
++	err = emit(func(row []string) error {
++		for i := range row { row[i] = auditSafe(row[i]) }
++		return w.Write(row)
++	})
++	w.Flush()
++	if err != nil { return err }
++	if err := w.Error(); err != nil { return err }
++	return f.Close()
++}
++
++func (a *sourceAudit) rememberStoreError(e error){a.mu.Lock();defer a.mu.Unlock();if a.storeErr==nil{a.storeErr=e}}
++func (a *sourceAudit) finish(results []Result, roundErr error) error {
++	if a.store!=nil{defer a.store.close();if e:=a.store.memberships(a.nodes,a.sources);e!=nil&&a.storeErr==nil{a.storeErr=e}}
++	if a.storeErr!=nil{return fmt.Errorf("persistent result storage: %w",a.storeErr)}
++	for _, r := range results {
++		if n := a.nodes[proxyutils.ConfigID(r.Proxy)]; n != nil {
++			n.latency = r.Latency.Milliseconds()
++			n.measured, n.speed = r.SpeedMeasured, r.Speed
++		}
++	}
++	counts := map[string]*auditCounts{}
++	for sid := range a.sources { counts[sid] = &auditCounts{} }
++	ids := make([]string,0,len(a.nodes))
++	checked, alive, measured, fast, deferred := 0,0,0,0,0
++	failures:=map[string]int{}
++	protocols:=map[string]*[3]int{}
++	latencyHistogram:=make([]int,6)
++	sourceStatus:=map[string]int{}
++	parsed:=0
++	for _,s:=range a.sources{sourceStatus[s.status]++;parsed+=s.parsed}
++	for id,n := range a.nodes {
++		ids = append(ids,id)
++		if n.checked { checked++ } else if n.reason=="deferred_previous_failure" { deferred++ }
++		proto:=n.protocol;if proto==""{proto="unknown"}
++		pc:=protocols[proto];if pc==nil{pc=&[3]int{};protocols[proto]=pc}
++		if n.checked{pc[0]++;if !n.alive{failures[n.reason]++}}else if n.reason=="deferred_previous_failure"{pc[2]++}
++		if n.alive { alive++;pc[1]++;idx:=0;for _,v:=range []int64{250,500,1000,2000,5000}{if n.latency>=v{idx++}};latencyHistogram[idx]++ }
++		if n.measured { measured++ }
++		if n.fast() { fast++ }
++		for sid := range n.sources {
++			c := counts[sid]; c.unique++
++			if n.checked { c.checked++ }
++			if n.alive { c.alive++; if len(n.sources)==1 { c.exclusiveAlive++ } }
++			if n.measured { c.measured++ }
++			if n.fast() { c.fast++; if len(n.sources)==1 { c.exclusiveFast++ } }
++		}
++	}
++	sort.Strings(ids)
++	sids := make([]string,0,len(counts))
++	for sid := range counts { sids=append(sids,sid) }
++	sort.Slice(sids,func(i,j int)bool{
++		x,y:=counts[sids[i]],counts[sids[j]]
++		if x.exclusiveFast!=y.exclusiveFast { return x.exclusiveFast>y.exclusiveFast }
++		if x.exclusiveAlive!=y.exclusiveAlive { return x.exclusiveAlive>y.exclusiveAlive }
++		if x.alive!=y.alive { return x.alive>y.alive }
++		return sids[i]<sids[j]
++	})
++	atoi:=strconv.Itoa
++	if err:=writeAuditCSV(filepath.Join(a.dir,"sources.csv"),[]string{"source_id","url","status","parsed","unique","checked","alive","alive_percent","speed_measured","fast","exclusive_alive","exclusive_fast"},func(write func([]string)error)error{
++		for _,sid:=range sids{
++			s,c:=a.sources[sid],counts[sid]
++			pct:=""
++			if c.checked>0 { pct=fmt.Sprintf("%.2f",100*float64(c.alive)/float64(c.checked)) }
++			if err:=write([]string{sid,s.url,s.status,atoi(s.parsed),atoi(c.unique),atoi(c.checked),atoi(c.alive),pct,atoi(c.measured),atoi(c.fast),atoi(c.exclusiveAlive),atoi(c.exclusiveFast)});err!=nil{return err}
++		}
++		return nil
++	});err!=nil{return err}
++	if err:=writeAuditCSV(filepath.Join(a.dir,"nodes.csv"),[]string{"config_id","protocol","transport","server","port","checked","alive","reason","latency_ms","speed_KiB_s","speed_measured","fast","source_count"},func(write func([]string)error)error{
++		for _,id:=range ids{
++			n:=a.nodes[id];lat,speed:="",""
++			if n.alive{lat=strconv.FormatInt(n.latency,10)}
++			if n.measured{speed=atoi(n.speed)}
++			if err:=write([]string{id,n.protocol,n.network,n.server,n.port,strconv.FormatBool(n.checked),strconv.FormatBool(n.alive),n.reason,lat,speed,strconv.FormatBool(n.measured),strconv.FormatBool(n.fast()),atoi(len(n.sources))});err!=nil{return err}
++		}
++		return nil
++	});err!=nil{return err}
++	if err:=writeAuditCSV(filepath.Join(a.dir,"memberships.csv"),[]string{"config_id","source_id"},func(write func([]string)error)error{
++		for _,id:=range ids{for sid:=range a.nodes[id].sources{if err:=write([]string{id,sid});err!=nil{return err}}}
++		return nil
++	});err!=nil{return err}
++	if a.quality != nil {
++		if err := a.writeQuality(results,roundErr==nil && checked+deferred==len(ids)); err != nil { return err }
++	}
++	state:="complete"
++	if roundErr!=nil || checked+deferred!=len(ids) || a.unidentified!=0 { state="incomplete" }
++	data,err:=json.MarshalIndent(map[string]any{"state":state,"started":a.start,"finished":time.Now(),"sources":len(sids),"unique":len(ids),"checked":checked,"deferred_previous_failure":deferred,"alive":alive,"speed_measured":measured,"fast":fast,"unidentified":a.unidentified,"fast_min_KiB_s":250,"fast_max_latency_ms":1500,"parsed":parsed,"failure_reasons":failures,"protocols":protocols,"latency_histogram":latencyHistogram,"source_status":sourceStatus},"","  ")
++	if err!=nil{return err}
++	return os.WriteFile(filepath.Join(a.dir,"status.json"),data,0600)
++}
+diff --git a/check/lab_store.go b/check/lab_store.go
+--- a/check/lab_store.go
++++ b/check/lab_store.go
+@@ -1,178 +1,189 @@
+-package check
+-
+-import (
+-	"crypto/sha256"
+-	"database/sql"
+-	"encoding/hex"
+-	"encoding/json"
+-	"fmt"
+-	"os"
+-	"path/filepath"
+-	"sort"
+-	"time"
+-
+-	"github.com/beck-8/subs-check/config"
+-	_ "modernc.org/sqlite"
+-)
+-
+-// Each completed primary or quality observation is committed before the worker
+-// advances. WAL recovery preserves committed results across process crashes.
+-// No API exposes the connection configuration blobs.
+-type labStore struct{ db *sql.DB; scope,run,policy string; initial,limit int }
+-func openLabStore(base string,c *LabControl,run string)(*labStore,error){
+-	if c==nil{return nil,fmt.Errorf("missing lab settings")}
+-	path:=filepath.Join(base,"lab.sqlite")
+-	// Create with private permissions before the driver opens it.
+-	f,e:=os.OpenFile(path,os.O_CREATE|os.O_RDWR,0600);if e!=nil{return nil,e};f.Close()
+-	db,e:=sql.Open("sqlite",path);if e!=nil{return nil,e}
+-	db.SetMaxOpenConns(1)
+-	fail:=func(err error)(*labStore,error){db.Close();return nil,err}
+-	for _,s:=range []string{
+-		"PRAGMA busy_timeout=5000","PRAGMA journal_mode=WAL","PRAGMA synchronous=FULL",
+-		"CREATE TABLE IF NOT EXISTS nodes(scope TEXT NOT NULL,id TEXT NOT NULL,config BLOB NOT NULL,last_check INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,failures INTEGER NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,id))",
+-		"CREATE TABLE IF NOT EXISTS observations(scope TEXT NOT NULL,run TEXT NOT NULL,id TEXT NOT NULL,checked INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,quality BLOB,PRIMARY KEY(scope,run,id))",
+-		"CREATE TABLE IF NOT EXISTS sources(scope TEXT NOT NULL,id TEXT NOT NULL,url TEXT NOT NULL,status TEXT NOT NULL,parsed INTEGER NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id))",
+-		"CREATE TABLE IF NOT EXISTS memberships(scope TEXT NOT NULL,id TEXT NOT NULL,source TEXT NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id,source))",
+-		"CREATE INDEX IF NOT EXISTS observations_time ON observations(scope,checked)",
+-		"CREATE INDEX IF NOT EXISTS observations_node ON observations(scope,id,checked DESC)",
+-	}{if _,e=db.Exec(s);e!=nil{return fail(e)}}
+-	return &labStore{db:db,scope:labScope(c),run:run,policy:labQualityPolicy(c),initial:c.FailureRetryMinutes,limit:c.FailureMaxMinutes},nil
+-}
+-func labScope(c *LabControl)string{
+-	// Quality thresholds are deliberately excluded: only primary failures are deferred.
+-	v:=fmt.Sprintf("%s|%s|strict=%t|timeout=%d",c.NetworkID,config.GlobalConfig.AliveTestUrl,c.Quality!=nil,config.GlobalConfig.Timeout)
+-	h:=sha256.Sum256([]byte(v));return hex.EncodeToString(h[:])
+-}
+-func(s *labStore)close(){s.db.Close()}
+-func retryDelay(initial,limit,failures int)time.Duration{
+-	n:=initial
+-	for i:=1;i<failures&&n<limit;i++{n=min(n*2,limit)}
+-	return time.Duration(n)*time.Minute
+-}
+-func(s *labStore)due(id string,now time.Time)(bool,bool,error){
+-	var alive,failures int;var last int64
+-	e:=s.db.QueryRow("SELECT alive,failures,last_check FROM nodes WHERE scope=? AND id=?",s.scope,id).Scan(&alive,&failures,&last)
+-	if e==sql.ErrNoRows{return true,false,nil};if e!=nil{return true,false,e}
+-	if alive!=0{return true,true,nil}
+-	return !now.Before(time.Unix(last,0).Add(retryDelay(s.initial,s.limit,failures))),true,nil
+-}
+-func(s *labStore)probe(id string,p map[string]any,reason string,now time.Time)error{
+-	if id==""{return nil}
+-	// Local DB contains credentials: never export it with diagnostic reports.
+-	raw,e:=json.Marshal(p);if e!=nil{return e}
+-	alive:=0;if reason==""{alive=1}
+-	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
+-	_,e=tx.Exec("INSERT INTO nodes(scope,id,config,last_check,alive,reason,failures) VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET config=excluded.config,last_check=excluded.last_check,alive=excluded.alive,reason=excluded.reason,failures=CASE WHEN excluded.alive=1 THEN 0 ELSE nodes.failures+1 END,latency_ms=0",s.scope,id,raw,now.Unix(),alive,reason,1-alive);if e!=nil{return e}
+-	_,e=tx.Exec("INSERT INTO observations(scope,run,id,checked,alive,reason) VALUES(?,?,?,?,?,?) ON CONFLICT(scope,run,id) DO UPDATE SET checked=excluded.checked,alive=excluded.alive,reason=excluded.reason",s.scope,s.run,id,now.Unix(),alive,reason);if e!=nil{return e}
+-	return tx.Commit()
+-}
+-func(s *labStore)latency(id string,ms int64)error{
+-	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
+-	if _,e=tx.Exec("UPDATE nodes SET latency_ms=? WHERE scope=? AND id=?",ms,s.scope,id);e!=nil{return e}
+-	if _,e=tx.Exec("UPDATE observations SET latency_ms=? WHERE scope=? AND run=? AND id=?",ms,s.scope,s.run,id);e!=nil{return e}
+-	return tx.Commit()
+-}
+-func(s *labStore)quality(id string,o qualityOutcome)error{
+-	raw,e:=json.Marshal(map[string]any{"policy":s.policy,"stage":o.stage,"content":o.content,"repeats":o.repeats,"small_mbps":o.small,"large_mbps":o.large,"header_ms":o.ttfbMS,"body_mbps":o.bodyMbps,"targets":o.targets,"failure":o.failure,"primary_mbps":o.primary,"secondary_mbps":o.secondary,"country":o.country,"egress_ip":o.egressIP,"independent_egress":o.verifiedIP,"asn":o.asn,"egress_verification":o.egressState});if e!=nil{return e}
+-	_,e=s.db.Exec("UPDATE observations SET quality=? WHERE scope=? AND run=? AND id=?",raw,s.scope,s.run,id)
+-	return e
+-}
+-func(s *labStore)memberships(nodes map[string]*auditNode,sources map[string]*auditSource)error{
+-	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback();now:=time.Now().Unix()
+-	src,e:=tx.Prepare("INSERT INTO sources VALUES(?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET url=excluded.url,status=excluded.status,parsed=excluded.parsed,last_seen=excluded.last_seen");if e!=nil{return e};defer src.Close()
+-	for id,x:=range sources{if _,e=src.Exec(s.scope,id,x.url,x.status,x.parsed,now);e!=nil{return e}}
+-	m,e:=tx.Prepare("INSERT INTO memberships VALUES(?,?,?,?) ON CONFLICT(scope,id,source) DO UPDATE SET last_seen=excluded.last_seen");if e!=nil{return e};defer m.Close()
+-	for id,n:=range nodes{for sid:=range n.sources{if _,e=m.Exec(s.scope,id,sid,now);e!=nil{return e}}}
+-	return tx.Commit()
+-}
+-type LabDBStats struct{
+-	Known int `json:"known"`
+-	Alive int `json:"alive"`
+-	Observations int `json:"observations"`
+-	QualityObservations int `json:"quality_observations"`
+-	Runs int `json:"runs"`
+-	Bytes int64 `json:"bytes"`
+-}
+-func ReadLabDBStats(base string,c *LabControl)(LabDBStats,error){
+-	var out LabDBStats
+-	path:=filepath.Join(base,"lab.sqlite")
+-	st,e:=os.Stat(path);if os.IsNotExist(e){return out,nil};if e!=nil{return out,e};out.Bytes=st.Size()
+-	if st,e:=os.Stat(path+"-wal");e==nil{out.Bytes+=st.Size()}
+-	db,e:=sql.Open("sqlite",path);if e!=nil{return out,e};defer db.Close();db.SetMaxOpenConns(1)
+-	if _,e=db.Exec("PRAGMA busy_timeout=1000");e!=nil{return out,e}
+-	scope:=labScope(c)
+-	if e=db.QueryRow("SELECT count(*),coalesce(sum(alive),0) FROM nodes WHERE scope=?",scope).Scan(&out.Known,&out.Alive);e!=nil{return out,e}
+-	e=db.QueryRow("SELECT count(*),count(quality),count(DISTINCT run) FROM observations WHERE scope=?",scope).Scan(&out.Observations,&out.QualityObservations,&out.Runs)
+-	return out,e
+-}
+-
+-type LabNodeRow struct{
+-	ID string `json:"id"`
+-	Server string `json:"server"`
+-	Protocol string `json:"protocol"`
+-	Checked int64 `json:"checked"`
+-	Alive bool `json:"alive"`
+-	Reason string `json:"reason"`
+-	LatencyMS int64 `json:"latency_ms"`
+-	Quality json.RawMessage `json:"quality"`
+-}
+-func ReadLabNodes(base string,c *LabControl,filter,query string,offset int)([]LabNodeRow,error){
+-	out:=make([]LabNodeRow,0,100)
+-	path:=filepath.Join(base,"lab.sqlite");if _,e:=os.Stat(path);os.IsNotExist(e){return out,nil}else if e!=nil{return nil,e}
+-	db,e:=sql.Open("sqlite",path);if e!=nil{return nil,e};defer db.Close();db.SetMaxOpenConns(1)
+-	if _,e=db.Exec("PRAGMA busy_timeout=2000");e!=nil{return nil,e}
+-	condition:="";switch filter{case "alive":condition=" AND n.alive=1";case "failed":condition=" AND n.alive=0";case "quality":condition=" AND json_extract(o.quality,'$.stage')='passed'";case "","all":default:return nil,fmt.Errorf("invalid node filter")}
+-	if offset<0||offset>10000000{return nil,fmt.Errorf("invalid offset")}
+-	rows,e:=db.Query("SELECT n.id,coalesce(json_extract(n.config,'$.server'),''),coalesce(json_extract(n.config,'$.type'),''),n.last_check,n.alive,n.reason,n.latency_ms,o.quality FROM nodes n LEFT JOIN observations o ON o.rowid=(SELECT rowid FROM observations WHERE scope=n.scope AND id=n.id ORDER BY checked DESC,rowid DESC LIMIT 1) WHERE n.scope=? AND (instr(lower(coalesce(json_extract(n.config,'$.server'),'')),lower(?))>0 OR instr(n.id,?)>0 OR instr(lower(coalesce(json_extract(n.config,'$.type'),'')),lower(?))>0)"+condition+" ORDER BY n.last_check DESC,n.id LIMIT 100 OFFSET ?",labScope(c),query,query,query,offset)
+-	if e!=nil{return nil,e};defer rows.Close()
+-	for rows.Next(){var v LabNodeRow;var q []byte;if e=rows.Scan(&v.ID,&v.Server,&v.Protocol,&v.Checked,&v.Alive,&v.Reason,&v.LatencyMS,&q);e!=nil{return nil,e};if json.Valid(q){v.Quality=json.RawMessage(q)};out=append(out,v)}
+-	return out,rows.Err()
+-}
+-
+-func labQualityPolicy(c *LabControl)string{
+-	if c.Quality==nil{return ""}
+-	q:=*c.Quality
+-	q.NameTemplate="";q.PreferredCountries=nil;q.Profiles=nil
+-	raw,_:=json.Marshal(q);h:=sha256.Sum256(raw);return hex.EncodeToString(h[:])
+-}
+-type LabObservation struct{
+-	Run string `json:"run"`
+-	Checked int64 `json:"checked"`
+-	Alive bool `json:"alive"`
+-	Reason string `json:"reason"`
+-	LatencyMS int64 `json:"latency_ms"`
+-	Quality json.RawMessage `json:"quality"`
+-}
+-type LabNodeHistory struct{
+-	Rows []LabObservation `json:"rows"`
+-	PrimarySamples int `json:"primary_samples"`
+-	PrimaryPassed int `json:"primary_passed"`
+-	QualitySamples int `json:"quality_samples"`
+-	QualityPassed int `json:"quality_passed"`
+-	MedianMbps float64 `json:"median_mbps"`
+-}
+-func ReadLabNodeHistory(base string,c *LabControl,id string)(LabNodeHistory,error){
+-	out:=LabNodeHistory{Rows:make([]LabObservation,0,30)}
+-	if _,e:=hex.DecodeString(id);len(id)!=64||e!=nil{return out,fmt.Errorf("invalid config ID")}
+-	path:=filepath.Join(base,"lab.sqlite");if _,e:=os.Stat(path);os.IsNotExist(e){return out,nil}else if e!=nil{return out,e}
+-	db,e:=sql.Open("sqlite",path);if e!=nil{return out,e};defer db.Close();db.SetMaxOpenConns(1)
+-	if _,e=db.Exec("PRAGMA busy_timeout=2000");e!=nil{return out,e}
+-	rows,e:=db.Query("SELECT run,checked,alive,reason,latency_ms,quality FROM observations WHERE scope=? AND id=? ORDER BY checked DESC,rowid DESC LIMIT 30",labScope(c),id)
+-	if e!=nil{return out,e};defer rows.Close()
+-	policy:=labQualityPolicy(c);speeds:=make([]float64,0,30)
+-	for rows.Next(){var v LabObservation;var raw []byte
+-		if e=rows.Scan(&v.Run,&v.Checked,&v.Alive,&v.Reason,&v.LatencyMS,&raw);e!=nil{return out,e}
+-		out.PrimarySamples++;if v.Alive{out.PrimaryPassed++}
+-		if json.Valid(raw){
+-			v.Quality=json.RawMessage(raw)
+-			var q struct{Policy string `json:"policy"`; Stage string `json:"stage"`; Speed float64 `json:"large_mbps"`}
+-			if json.Unmarshal(raw,&q)==nil&&q.Policy==policy&&policy!=""&&q.Stage!=""&&q.Stage!="ready_speed"{
+-				out.QualitySamples++;if q.Stage=="passed"{out.QualityPassed++};if q.Speed>0{speeds=append(speeds,q.Speed)}
+-			}
+-		}
+-		out.Rows=append(out.Rows,v)
+-	}
+-	if e=rows.Err();e!=nil{return out,e}
+-	if len(speeds)>0{sort.Float64s(speeds);m:=len(speeds)/2;out.MedianMbps=speeds[m];if len(speeds)%2==0{out.MedianMbps=(speeds[m-1]+speeds[m])/2}}
+-	return out,nil
+-}
++package check
++
++import (
++	"crypto/sha256"
++	"database/sql"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sort"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++	_ "modernc.org/sqlite"
++)
++
++// Each completed primary or quality observation is committed before the worker
++// advances. WAL recovery preserves committed results across process crashes.
++// No API exposes the connection configuration blobs.
++type labStore struct{ db *sql.DB; scope,run,policy string; initial,limit int }
++func openLabStore(base string,c *LabControl,run string)(*labStore,error){
++	if c==nil{return nil,fmt.Errorf("missing lab settings")}
++	path:=filepath.Join(base,"lab.sqlite")
++	// Create with private permissions before the driver opens it.
++	f,e:=os.OpenFile(path,os.O_CREATE|os.O_RDWR,0600);if e!=nil{return nil,e};f.Close()
++	db,e:=sql.Open("sqlite",path);if e!=nil{return nil,e}
++	db.SetMaxOpenConns(1)
++	fail:=func(err error)(*labStore,error){db.Close();return nil,err}
++	for _,s:=range []string{
++		"PRAGMA busy_timeout=5000","PRAGMA journal_mode=WAL","PRAGMA synchronous=FULL",
++		"CREATE TABLE IF NOT EXISTS nodes(scope TEXT NOT NULL,id TEXT NOT NULL,config BLOB NOT NULL,last_check INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,failures INTEGER NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,id))",
++		"CREATE TABLE IF NOT EXISTS observations(scope TEXT NOT NULL,run TEXT NOT NULL,id TEXT NOT NULL,checked INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,quality BLOB,PRIMARY KEY(scope,run,id))",
++		"CREATE TABLE IF NOT EXISTS sources(scope TEXT NOT NULL,id TEXT NOT NULL,url TEXT NOT NULL,status TEXT NOT NULL,parsed INTEGER NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id))",
++		"CREATE TABLE IF NOT EXISTS memberships(scope TEXT NOT NULL,id TEXT NOT NULL,source TEXT NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id,source))",
++		"CREATE INDEX IF NOT EXISTS observations_time ON observations(scope,checked)",
++		"CREATE INDEX IF NOT EXISTS observations_node ON observations(scope,id,checked DESC)",
++	}{if _,e=db.Exec(s);e!=nil{return fail(e)}}
++	return &labStore{db:db,scope:labScope(c),run:run,policy:labQualityPolicy(c),initial:c.FailureRetryMinutes,limit:c.FailureMaxMinutes},nil
++}
++func labScope(c *LabControl)string{
++	// Quality thresholds are deliberately excluded: only primary failures are deferred.
++	v:=fmt.Sprintf("%s|%s|strict=%t|timeout=%d",c.NetworkID,config.GlobalConfig.AliveTestUrl,c.Quality!=nil,config.GlobalConfig.Timeout)
++	h:=sha256.Sum256([]byte(v));return hex.EncodeToString(h[:])
++}
++func(s *labStore)close(){s.db.Close()}
++func retryDelay(initial,limit,failures int)time.Duration{
++	n:=initial
++	for i:=1;i<failures&&n<limit;i++{n=min(n*2,limit)}
++	return time.Duration(n)*time.Minute
++}
++func(s *labStore)due(id string,now time.Time)(bool,bool,error){
++	due,known,_,e:=s.classify(id,now)
++	return due,known,e
++}
++// Priority 2: last quality pass; 1: last primary pass; 0: new or failed.
++func(s *labStore)classify(id string,now time.Time)(bool,bool,uint8,error){
++	var alive,failures int;var last int64
++	e:=s.db.QueryRow("SELECT alive,failures,last_check FROM nodes WHERE scope=? AND id=?",s.scope,id).Scan(&alive,&failures,&last)
++	if e==sql.ErrNoRows{return true,false,0,nil};if e!=nil{return true,false,0,e}
++	if alive!=0{
++		var stage string
++		e=s.db.QueryRow("SELECT coalesce(json_extract(quality,'$.stage'),'') FROM observations WHERE scope=? AND id=? ORDER BY checked DESC,rowid DESC LIMIT 1",s.scope,id).Scan(&stage)
++		if e!=nil&&e!=sql.ErrNoRows{return true,true,1,e}
++		if stage=="passed"{return true,true,2,nil}
++		return true,true,1,nil
++	}
++	return !now.Before(time.Unix(last,0).Add(retryDelay(s.initial,s.limit,failures))),true,0,nil
++}
++func(s *labStore)probe(id string,p map[string]any,reason string,now time.Time)error{
++	if id==""{return nil}
++	// Local DB contains credentials: never export it with diagnostic reports.
++	raw,e:=json.Marshal(p);if e!=nil{return e}
++	alive:=0;if reason==""{alive=1}
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
++	_,e=tx.Exec("INSERT INTO nodes(scope,id,config,last_check,alive,reason,failures) VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET config=excluded.config,last_check=excluded.last_check,alive=excluded.alive,reason=excluded.reason,failures=CASE WHEN excluded.alive=1 THEN 0 ELSE nodes.failures+1 END,latency_ms=0",s.scope,id,raw,now.Unix(),alive,reason,1-alive);if e!=nil{return e}
++	_,e=tx.Exec("INSERT INTO observations(scope,run,id,checked,alive,reason) VALUES(?,?,?,?,?,?) ON CONFLICT(scope,run,id) DO UPDATE SET checked=excluded.checked,alive=excluded.alive,reason=excluded.reason",s.scope,s.run,id,now.Unix(),alive,reason);if e!=nil{return e}
++	return tx.Commit()
++}
++func(s *labStore)latency(id string,ms int64)error{
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
++	if _,e=tx.Exec("UPDATE nodes SET latency_ms=? WHERE scope=? AND id=?",ms,s.scope,id);e!=nil{return e}
++	if _,e=tx.Exec("UPDATE observations SET latency_ms=? WHERE scope=? AND run=? AND id=?",ms,s.scope,s.run,id);e!=nil{return e}
++	return tx.Commit()
++}
++func(s *labStore)quality(id string,o qualityOutcome)error{
++	raw,e:=json.Marshal(map[string]any{"policy":s.policy,"stage":o.stage,"content":o.content,"repeats":o.repeats,"small_mbps":o.small,"large_mbps":o.large,"header_ms":o.ttfbMS,"body_mbps":o.bodyMbps,"targets":o.targets,"failure":o.failure,"primary_mbps":o.primary,"secondary_mbps":o.secondary,"country":o.country,"egress_ip":o.egressIP,"independent_egress":o.verifiedIP,"asn":o.asn,"egress_verification":o.egressState});if e!=nil{return e}
++	_,e=s.db.Exec("UPDATE observations SET quality=? WHERE scope=? AND run=? AND id=?",raw,s.scope,s.run,id)
++	return e
++}
++func(s *labStore)memberships(nodes map[string]*auditNode,sources map[string]*auditSource)error{
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback();now:=time.Now().Unix()
++	src,e:=tx.Prepare("INSERT INTO sources VALUES(?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET url=excluded.url,status=excluded.status,parsed=excluded.parsed,last_seen=excluded.last_seen");if e!=nil{return e};defer src.Close()
++	for id,x:=range sources{if _,e=src.Exec(s.scope,id,x.url,x.status,x.parsed,now);e!=nil{return e}}
++	m,e:=tx.Prepare("INSERT INTO memberships VALUES(?,?,?,?) ON CONFLICT(scope,id,source) DO UPDATE SET last_seen=excluded.last_seen");if e!=nil{return e};defer m.Close()
++	for id,n:=range nodes{for sid:=range n.sources{if _,e=m.Exec(s.scope,id,sid,now);e!=nil{return e}}}
++	return tx.Commit()
++}
++type LabDBStats struct{
++	Known int `json:"known"`
++	Alive int `json:"alive"`
++	Observations int `json:"observations"`
++	QualityObservations int `json:"quality_observations"`
++	Runs int `json:"runs"`
++	Bytes int64 `json:"bytes"`
++}
++func ReadLabDBStats(base string,c *LabControl)(LabDBStats,error){
++	var out LabDBStats
++	path:=filepath.Join(base,"lab.sqlite")
++	st,e:=os.Stat(path);if os.IsNotExist(e){return out,nil};if e!=nil{return out,e};out.Bytes=st.Size()
++	if st,e:=os.Stat(path+"-wal");e==nil{out.Bytes+=st.Size()}
++	db,e:=sql.Open("sqlite",path);if e!=nil{return out,e};defer db.Close();db.SetMaxOpenConns(1)
++	if _,e=db.Exec("PRAGMA busy_timeout=1000");e!=nil{return out,e}
++	scope:=labScope(c)
++	if e=db.QueryRow("SELECT count(*),coalesce(sum(alive),0) FROM nodes WHERE scope=?",scope).Scan(&out.Known,&out.Alive);e!=nil{return out,e}
++	e=db.QueryRow("SELECT count(*),count(quality),count(DISTINCT run) FROM observations WHERE scope=?",scope).Scan(&out.Observations,&out.QualityObservations,&out.Runs)
++	return out,e
++}
++
++type LabNodeRow struct{
++	ID string `json:"id"`
++	Server string `json:"server"`
++	Protocol string `json:"protocol"`
++	Checked int64 `json:"checked"`
++	Alive bool `json:"alive"`
++	Reason string `json:"reason"`
++	LatencyMS int64 `json:"latency_ms"`
++	Quality json.RawMessage `json:"quality"`
++}
++func ReadLabNodes(base string,c *LabControl,filter,query string,offset int)([]LabNodeRow,error){
++	out:=make([]LabNodeRow,0,100)
++	path:=filepath.Join(base,"lab.sqlite");if _,e:=os.Stat(path);os.IsNotExist(e){return out,nil}else if e!=nil{return nil,e}
++	db,e:=sql.Open("sqlite",path);if e!=nil{return nil,e};defer db.Close();db.SetMaxOpenConns(1)
++	if _,e=db.Exec("PRAGMA busy_timeout=2000");e!=nil{return nil,e}
++	condition:="";switch filter{case "alive":condition=" AND n.alive=1";case "failed":condition=" AND n.alive=0";case "quality":condition=" AND json_extract(o.quality,'$.stage')='passed'";case "","all":default:return nil,fmt.Errorf("invalid node filter")}
++	if offset<0||offset>10000000{return nil,fmt.Errorf("invalid offset")}
++	rows,e:=db.Query("SELECT n.id,coalesce(json_extract(n.config,'$.server'),''),coalesce(json_extract(n.config,'$.type'),''),n.last_check,n.alive,n.reason,n.latency_ms,o.quality FROM nodes n LEFT JOIN observations o ON o.rowid=(SELECT rowid FROM observations WHERE scope=n.scope AND id=n.id ORDER BY checked DESC,rowid DESC LIMIT 1) WHERE n.scope=? AND (instr(lower(coalesce(json_extract(n.config,'$.server'),'')),lower(?))>0 OR instr(n.id,?)>0 OR instr(lower(coalesce(json_extract(n.config,'$.type'),'')),lower(?))>0)"+condition+" ORDER BY n.last_check DESC,n.id LIMIT 100 OFFSET ?",labScope(c),query,query,query,offset)
++	if e!=nil{return nil,e};defer rows.Close()
++	for rows.Next(){var v LabNodeRow;var q []byte;if e=rows.Scan(&v.ID,&v.Server,&v.Protocol,&v.Checked,&v.Alive,&v.Reason,&v.LatencyMS,&q);e!=nil{return nil,e};if json.Valid(q){v.Quality=json.RawMessage(q)};out=append(out,v)}
++	return out,rows.Err()
++}
++
++func labQualityPolicy(c *LabControl)string{
++	if c.Quality==nil{return ""}
++	q:=*c.Quality
++	q.NameTemplate="";q.PreferredCountries=nil;q.Profiles=nil
++	raw,_:=json.Marshal(q);h:=sha256.Sum256(raw);return hex.EncodeToString(h[:])
++}
++type LabObservation struct{
++	Run string `json:"run"`
++	Checked int64 `json:"checked"`
++	Alive bool `json:"alive"`
++	Reason string `json:"reason"`
++	LatencyMS int64 `json:"latency_ms"`
++	Quality json.RawMessage `json:"quality"`
++}
++type LabNodeHistory struct{
++	Rows []LabObservation `json:"rows"`
++	PrimarySamples int `json:"primary_samples"`
++	PrimaryPassed int `json:"primary_passed"`
++	QualitySamples int `json:"quality_samples"`
++	QualityPassed int `json:"quality_passed"`
++	MedianMbps float64 `json:"median_mbps"`
++}
++func ReadLabNodeHistory(base string,c *LabControl,id string)(LabNodeHistory,error){
++	out:=LabNodeHistory{Rows:make([]LabObservation,0,30)}
++	if _,e:=hex.DecodeString(id);len(id)!=64||e!=nil{return out,fmt.Errorf("invalid config ID")}
++	path:=filepath.Join(base,"lab.sqlite");if _,e:=os.Stat(path);os.IsNotExist(e){return out,nil}else if e!=nil{return out,e}
++	db,e:=sql.Open("sqlite",path);if e!=nil{return out,e};defer db.Close();db.SetMaxOpenConns(1)
++	if _,e=db.Exec("PRAGMA busy_timeout=2000");e!=nil{return out,e}
++	rows,e:=db.Query("SELECT run,checked,alive,reason,latency_ms,quality FROM observations WHERE scope=? AND id=? ORDER BY checked DESC,rowid DESC LIMIT 30",labScope(c),id)
++	if e!=nil{return out,e};defer rows.Close()
++	policy:=labQualityPolicy(c);speeds:=make([]float64,0,30)
++	for rows.Next(){var v LabObservation;var raw []byte
++		if e=rows.Scan(&v.Run,&v.Checked,&v.Alive,&v.Reason,&v.LatencyMS,&raw);e!=nil{return out,e}
++		out.PrimarySamples++;if v.Alive{out.PrimaryPassed++}
++		if json.Valid(raw){
++			v.Quality=json.RawMessage(raw)
++			var q struct{Policy string `json:"policy"`; Stage string `json:"stage"`; Speed float64 `json:"large_mbps"`}
++			if json.Unmarshal(raw,&q)==nil&&q.Policy==policy&&policy!=""&&q.Stage!=""&&q.Stage!="ready_speed"{
++				out.QualitySamples++;if q.Stage=="passed"{out.QualityPassed++};if q.Speed>0{speeds=append(speeds,q.Speed)}
++			}
++		}
++		out.Rows=append(out.Rows,v)
++	}
++	if e=rows.Err();e!=nil{return out,e}
++	if len(speeds)>0{sort.Float64s(speeds);m:=len(speeds)/2;out.MedianMbps=speeds[m];if len(speeds)%2==0{out.MedianMbps=(speeds[m-1]+speeds[m])/2}}
++	return out,nil
++}
+diff --git a/check/lab_priority.go b/check/lab_priority.go
+new file mode 100644
+--- /dev/null
++++ b/check/lab_priority.go
+@@ -0,0 +1,31 @@
++package check
++
++import (
++	"encoding/csv"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++// Preserve the shuffled relative order within each priority group.
++func labPriorityOrder(order []int,priorities []uint8)[]int{
++	out:=make([]int,0,len(order))
++	for level:=2;level>=0;level--{for _,i:=range order{if min(priorities[i],2)==uint8(level){out=append(out,i)}}}
++	return out
++}
++
++// A local test may inherit memberships from an earlier source audit.
++// This is historical attribution, not a claim that the source was fetched now.
++func(a *sourceAudit)restoreProvenance(dir string)error{
++	f,e:=os.Open(filepath.Join(dir,"sources.csv"));if e!=nil{return e};defer f.Close()
++	r:=csv.NewReader(f);h,e:=r.Read();if e!=nil||len(h)<3||strings.TrimPrefix(h[0],"\ufeff")!="source_id"||h[1]!="url"{return fmt.Errorf("invalid source report")}
++	sources:=map[string]string{}
++	for{row,e:=r.Read();if e==io.EOF{break};if e!=nil{return e};sources[row[0]]=row[1]}
++	m,e:=os.Open(filepath.Join(dir,"memberships.csv"));if e!=nil{return e};defer m.Close()
++	r=csv.NewReader(m);h,e=r.Read();if e!=nil||len(h)!=2||strings.TrimPrefix(h[0],"\ufeff")!="config_id"||h[1]!="source_id"{return fmt.Errorf("invalid membership report")}
++	local:=sourceID("local:quality-input")
++	for{row,e:=r.Read();if e==io.EOF{break};if e!=nil{return e};n:=a.nodes[row[0]];if n==nil{continue};url,ok:=sources[row[1]];if !ok{continue};sid:=row[1];if a.sources[sid]==nil{a.sources[sid]=&auditSource{url:url,status:"historical_attribution"}};delete(n.sources,local);n.sources[sid]=struct{}{}}
++	return nil
++}
+diff --git a/check/lab_priority_test.go b/check/lab_priority_test.go
+new file mode 100644
+--- /dev/null
++++ b/check/lab_priority_test.go
+@@ -0,0 +1,16 @@
++package check
++
++import("testing";"reflect";"os";"path/filepath")
++func TestLabPriorityOrder(t *testing.T){
++	if got:=labPriorityOrder([]int{3,1,0,2},[]uint8{1,0,2,2});!reflect.DeepEqual(got,[]int{3,2,0,1}){t.Fatal(got)}
++}
++func TestLabHistoricalProvenance(t *testing.T){
++	dir:=t.TempDir()
++	if e:=os.WriteFile(filepath.Join(dir,"sources.csv"),[]byte("source_id,url,status\ns1,https://example.com,ok\n"),0600);e!=nil{t.Fatal(e)}
++	if e:=os.WriteFile(filepath.Join(dir,"memberships.csv"),[]byte("config_id,source_id\na,s1\n"),0600);e!=nil{t.Fatal(e)}
++	local:=sourceID("local:quality-input")
++	a:=&sourceAudit{nodes:map[string]*auditNode{"a":{sources:map[string]struct{}{local:{}}},"b":{sources:map[string]struct{}{local:{}}}},sources:map[string]*auditSource{}}
++	if e:=a.restoreProvenance(dir);e!=nil{t.Fatal(e)}
++	if _,ok:=a.nodes["a"].sources["s1"];!ok||len(a.nodes["a"].sources)!=1||a.sources["s1"].status!="historical_attribution"{t.Fatal("bad historical source")}
++	if _,ok:=a.nodes["b"].sources[local];!ok{t.Fatal("unmatched node lost its source")}
++}
