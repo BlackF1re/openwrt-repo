@@ -67,4 +67,21 @@ for arch in aarch64_cortex-a53 mipsel_24kc; do
   echo "OK: $arch -> $expected"
 done
 
+if [[ -f "$dist_dir/PROXY_LAB_VERSION" ]]; then
+  proxy_tag="$(cat "$dist_dir/PROXY_LAB_VERSION")"
+  [[ "$proxy_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  for arch in aarch64_cortex-a53 mipsel_24kc mips_24kc arm_cortex-a7_neon-vfpv4 x86_64; do
+    pkg="proxy-lab-${proxy_tag#v}-r0.apk"
+    package_dir="$out_dir/releases/25.12/$arch"
+    [[ -s "$dist_dir/$arch/$pkg" && -s "$package_dir/$pkg" && -s "$package_dir/packages.adb" ]] || {
+      echo "Missing Proxy Lab package or index: $arch" >&2
+      exit 1
+    }
+    keyring=("$package_dir"/blackf1re-openwrt-keyring-*.apk)
+    [[ ${#keyring[@]} -eq 1 && -s "${keyring[0]}" ]] || exit 1
+    for package in "$package_dir"/*.apk; do
+      [[ "$package" == "${keyring[0]}" || -s "$dist_dir/$arch/${package##*/}" ]] || exit 1
+    done
+  done
+fi
 echo "Feed layout and signing key checks passed for $tag."

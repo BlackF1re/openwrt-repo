@@ -8,6 +8,7 @@ A community-maintained APK feed for useful third-party packages that are not ava
 | Package | Architecture | Source |
 |---|---|---|
 | `beszel-agent` | `aarch64_cortex-a53`, `mipsel_24kc` | [vernette/beszel-agent-openwrt](https://github.com/vernette/beszel-agent-openwrt) |
+| `proxy-lab` (after first verified release) | `aarch64_cortex-a53`, `mipsel_24kc`, `mips_24kc`, `arm_cortex-a7_neon-vfpv4`, `x86_64` | [BlackF1re/proxy-lab](https://github.com/BlackF1re/proxy-lab) |
 
 </details>
 
@@ -51,3 +52,7 @@ Use the package name rather than installing a local `.apk` file. This keeps the 
 ## Compatibility
 
 This feed uses the OpenWrt APK repository format and is intended for OpenWrt **25.12+**. A package is available only on the architectures listed for it above.
+
+## Proxy Lab
+
+After the first verified release is published, install with `apk add proxy-lab` and upgrade with `apk update && apk upgrade proxy-lab`. The service is opt-in; see [storage and service setup](https://github.com/BlackF1re/proxy-lab/blob/main/docs/openwrt.md). The feed automatically imports stable releases, validates each asset digest and signs packages with the existing feed key. The legacy `subs-check` package is unchanged.

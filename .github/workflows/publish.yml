@@ -1,4 +1,4 @@
-name: Publish Beszel APK feed
+name: Publish signed OpenWrt APK feed
 
 on:
   push:
@@ -23,12 +23,13 @@ concurrency:
 
 jobs:
   fetch:
-    name: Fetch upstream APKs
+    name: Collect package releases
     runs-on: ubuntu-24.04
     outputs:
       changed: ${{ steps.fetch.outputs.changed }}
       version: ${{ steps.fetch.outputs.version }}
       subs_check: ${{ steps.subs_check.outputs.package }}
+      proxy_lab: ${{ steps.proxy_lab.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,11 +51,17 @@ jobs:
             echo 'rebuild=true' >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Check Proxy Lab release
+        id: proxy_lab
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch-proxy-lab.sh check
+
       - name: Check upstream release and fetch APKs
         id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
-          FORCE: ${{ steps.subs_check.outputs.rebuild == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force) || false }}
+          FORCE: ${{ steps.proxy_lab.outputs.changed == 'true' || steps.subs_check.outputs.rebuild == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force) || false }}
         run: bash scripts/fetch-upstream.sh
 
       - uses: actions/setup-go@v6
@@ -77,6 +84,10 @@ jobs:
           bash packages/subs-check/build-apk.sh "$RUNNER_TEMP/subs-check/subs-check" \
             "$RUNNER_TEMP/subs-check-feed" "$RUNNER_TEMP/subs-check-test.pem"
           cp "$RUNNER_TEMP/subs-check-feed/$PACKAGE" dist/mipsel_24kc/
+
+      - name: Fetch verified Proxy Lab APKs
+        if: steps.fetch.outputs.changed == 'true' && steps.proxy_lab.outputs.version != ''
+        run: bash scripts/fetch-proxy-lab.sh download
 
       - name: Validate feed configuration
         if: steps.fetch.outputs.changed == 'true'
@@ -203,6 +214,7 @@ jobs:
         run: |
           set -euo pipefail
           cp dist/UPSTREAM_VERSION out/UPSTREAM_VERSION
+          if [[ -f dist/PROXY_LAB_VERSION ]]; then cp dist/PROXY_LAB_VERSION out/PROXY_LAB_VERSION; fi
           version="$(sed 's/^v//' out/UPSTREAM_VERSION)"
           sed "s/VERSION_PLACEHOLDER/$version/g" site/index.html > out/index.html
 
@@ -224,6 +236,7 @@ jobs:
           FEED_URL: https://blackf1re.github.io/openwrt-repo
           EXPECTED_VERSION: ${{ needs.fetch.outputs.version }}
           SUBS_CHECK_PACKAGE: ${{ needs.fetch.outputs.subs_check }}
+          PROXY_LAB_VERSION: ${{ needs.fetch.outputs.proxy_lab }}
         run: |
           set -euo pipefail
           for attempt in $(seq 1 12); do
@@ -239,4 +252,17 @@ jobs:
           owfeed verify --release 25.12 --arch mipsel_24kc
           if [[ -n "$SUBS_CHECK_PACKAGE" ]]; then
             curl -fsSI --retry 4 "$FEED_URL/releases/25.12/mipsel_24kc/$SUBS_CHECK_PACKAGE" >/dev/null
+          fi
+
+          if [[ -n "$PROXY_LAB_VERSION" ]]; then
+            for attempt in $(seq 1 12); do
+              live="$(curl -fsSL "$FEED_URL/PROXY_LAB_VERSION" 2>/dev/null || true)"
+              [[ "$live" == "$PROXY_LAB_VERSION" ]] && break
+              [[ "$attempt" -lt 12 ]] || exit 1
+              sleep 10
+            done
+            for arch in aarch64_cortex-a53 mipsel_24kc mips_24kc arm_cortex-a7_neon-vfpv4 x86_64; do
+              owfeed verify --release 25.12 --arch "$arch"
+              curl -fsSI --retry 4 "$FEED_URL/releases/25.12/$arch/proxy-lab-${PROXY_LAB_VERSION#v}-r0.apk" >/dev/null
+            done
           fi
