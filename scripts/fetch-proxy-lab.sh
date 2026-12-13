@@ -22,6 +22,13 @@ if [[ "$1" == check ]]; then
   tag="$(jq -er 'select(.draft==false and .prerelease==false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$manifest")"
   changed=false
   live="$(curl -fsSL "$base/PROXY_LAB_VERSION" 2>/dev/null || true)"
+  # Earlier releases predate the required OpenWrt installation smoke test.
+  if [[ "$(printf '%s\n' v0.1.3 "$tag" | sort -V | head -n1)" != v0.1.3 ]]; then
+    [[ -z "$live" ]] || fail "upstream release is older than the already published feed"
+    echo "Waiting for a release with a verified OpenWrt installer (v0.1.3 or later)."
+    echo "changed=false" >> "$GITHUB_OUTPUT"
+    exit 0
+  fi
   [[ "$live" == "$tag" ]] || changed=true
   for arch in "${arches[@]}"; do
     asset="proxy-lab-${tag#v}-r0_$arch.apk"
