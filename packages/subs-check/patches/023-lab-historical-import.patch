@@ -1,0 +1,1342 @@
+diff --git a/check/lab_store.go b/check/lab_store.go
+--- a/check/lab_store.go
++++ b/check/lab_store.go
+@@ -1,189 +1,204 @@
+-package check
+-
+-import (
+-	"crypto/sha256"
+-	"database/sql"
+-	"encoding/hex"
+-	"encoding/json"
+-	"fmt"
+-	"os"
+-	"path/filepath"
+-	"sort"
+-	"time"
+-
+-	"github.com/beck-8/subs-check/config"
+-	_ "modernc.org/sqlite"
+-)
+-
+-// Each completed primary or quality observation is committed before the worker
+-// advances. WAL recovery preserves committed results across process crashes.
+-// No API exposes the connection configuration blobs.
+-type labStore struct{ db *sql.DB; scope,run,policy string; initial,limit int }
+-func openLabStore(base string,c *LabControl,run string)(*labStore,error){
+-	if c==nil{return nil,fmt.Errorf("missing lab settings")}
+-	path:=filepath.Join(base,"lab.sqlite")
+-	// Create with private permissions before the driver opens it.
+-	f,e:=os.OpenFile(path,os.O_CREATE|os.O_RDWR,0600);if e!=nil{return nil,e};f.Close()
+-	db,e:=sql.Open("sqlite",path);if e!=nil{return nil,e}
+-	db.SetMaxOpenConns(1)
+-	fail:=func(err error)(*labStore,error){db.Close();return nil,err}
+-	for _,s:=range []string{
+-		"PRAGMA busy_timeout=5000","PRAGMA journal_mode=WAL","PRAGMA synchronous=FULL",
+-		"CREATE TABLE IF NOT EXISTS nodes(scope TEXT NOT NULL,id TEXT NOT NULL,config BLOB NOT NULL,last_check INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,failures INTEGER NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,id))",
+-		"CREATE TABLE IF NOT EXISTS observations(scope TEXT NOT NULL,run TEXT NOT NULL,id TEXT NOT NULL,checked INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,quality BLOB,PRIMARY KEY(scope,run,id))",
+-		"CREATE TABLE IF NOT EXISTS sources(scope TEXT NOT NULL,id TEXT NOT NULL,url TEXT NOT NULL,status TEXT NOT NULL,parsed INTEGER NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id))",
+-		"CREATE TABLE IF NOT EXISTS memberships(scope TEXT NOT NULL,id TEXT NOT NULL,source TEXT NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id,source))",
+-		"CREATE INDEX IF NOT EXISTS observations_time ON observations(scope,checked)",
+-		"CREATE INDEX IF NOT EXISTS observations_node ON observations(scope,id,checked DESC)",
+-	}{if _,e=db.Exec(s);e!=nil{return fail(e)}}
+-	return &labStore{db:db,scope:labScope(c),run:run,policy:labQualityPolicy(c),initial:c.FailureRetryMinutes,limit:c.FailureMaxMinutes},nil
+-}
+-func labScope(c *LabControl)string{
+-	// Quality thresholds are deliberately excluded: only primary failures are deferred.
+-	v:=fmt.Sprintf("%s|%s|strict=%t|timeout=%d",c.NetworkID,config.GlobalConfig.AliveTestUrl,c.Quality!=nil,config.GlobalConfig.Timeout)
+-	h:=sha256.Sum256([]byte(v));return hex.EncodeToString(h[:])
+-}
+-func(s *labStore)close(){s.db.Close()}
+-func retryDelay(initial,limit,failures int)time.Duration{
+-	n:=initial
+-	for i:=1;i<failures&&n<limit;i++{n=min(n*2,limit)}
+-	return time.Duration(n)*time.Minute
+-}
+-func(s *labStore)due(id string,now time.Time)(bool,bool,error){
+-	due,known,_,e:=s.classify(id,now)
+-	return due,known,e
+-}
+-// Priority 2: last quality pass; 1: last primary pass; 0: new or failed.
+-func(s *labStore)classify(id string,now time.Time)(bool,bool,uint8,error){
+-	var alive,failures int;var last int64
+-	e:=s.db.QueryRow("SELECT alive,failures,last_check FROM nodes WHERE scope=? AND id=?",s.scope,id).Scan(&alive,&failures,&last)
+-	if e==sql.ErrNoRows{return true,false,0,nil};if e!=nil{return true,false,0,e}
+-	if alive!=0{
+-		var stage string
+-		e=s.db.QueryRow("SELECT coalesce(json_extract(quality,'$.stage'),'') FROM observations WHERE scope=? AND id=? ORDER BY checked DESC,rowid DESC LIMIT 1",s.scope,id).Scan(&stage)
+-		if e!=nil&&e!=sql.ErrNoRows{return true,true,1,e}
+-		if stage=="passed"{return true,true,2,nil}
+-		return true,true,1,nil
+-	}
+-	return !now.Before(time.Unix(last,0).Add(retryDelay(s.initial,s.limit,failures))),true,0,nil
+-}
+-func(s *labStore)probe(id string,p map[string]any,reason string,now time.Time)error{
+-	if id==""{return nil}
+-	// Local DB contains credentials: never export it with diagnostic reports.
+-	raw,e:=json.Marshal(p);if e!=nil{return e}
+-	alive:=0;if reason==""{alive=1}
+-	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
+-	_,e=tx.Exec("INSERT INTO nodes(scope,id,config,last_check,alive,reason,failures) VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET config=excluded.config,last_check=excluded.last_check,alive=excluded.alive,reason=excluded.reason,failures=CASE WHEN excluded.alive=1 THEN 0 ELSE nodes.failures+1 END,latency_ms=0",s.scope,id,raw,now.Unix(),alive,reason,1-alive);if e!=nil{return e}
+-	_,e=tx.Exec("INSERT INTO observations(scope,run,id,checked,alive,reason) VALUES(?,?,?,?,?,?) ON CONFLICT(scope,run,id) DO UPDATE SET checked=excluded.checked,alive=excluded.alive,reason=excluded.reason",s.scope,s.run,id,now.Unix(),alive,reason);if e!=nil{return e}
+-	return tx.Commit()
+-}
+-func(s *labStore)latency(id string,ms int64)error{
+-	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
+-	if _,e=tx.Exec("UPDATE nodes SET latency_ms=? WHERE scope=? AND id=?",ms,s.scope,id);e!=nil{return e}
+-	if _,e=tx.Exec("UPDATE observations SET latency_ms=? WHERE scope=? AND run=? AND id=?",ms,s.scope,s.run,id);e!=nil{return e}
+-	return tx.Commit()
+-}
+-func(s *labStore)quality(id string,o qualityOutcome)error{
+-	raw,e:=json.Marshal(map[string]any{"policy":s.policy,"stage":o.stage,"content":o.content,"repeats":o.repeats,"small_mbps":o.small,"large_mbps":o.large,"header_ms":o.ttfbMS,"body_mbps":o.bodyMbps,"targets":o.targets,"failure":o.failure,"primary_mbps":o.primary,"secondary_mbps":o.secondary,"country":o.country,"egress_ip":o.egressIP,"independent_egress":o.verifiedIP,"asn":o.asn,"egress_verification":o.egressState});if e!=nil{return e}
+-	_,e=s.db.Exec("UPDATE observations SET quality=? WHERE scope=? AND run=? AND id=?",raw,s.scope,s.run,id)
+-	return e
+-}
+-func(s *labStore)memberships(nodes map[string]*auditNode,sources map[string]*auditSource)error{
+-	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback();now:=time.Now().Unix()
+-	src,e:=tx.Prepare("INSERT INTO sources VALUES(?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET url=excluded.url,status=excluded.status,parsed=excluded.parsed,last_seen=excluded.last_seen");if e!=nil{return e};defer src.Close()
+-	for id,x:=range sources{if _,e=src.Exec(s.scope,id,x.url,x.status,x.parsed,now);e!=nil{return e}}
+-	m,e:=tx.Prepare("INSERT INTO memberships VALUES(?,?,?,?) ON CONFLICT(scope,id,source) DO UPDATE SET last_seen=excluded.last_seen");if e!=nil{return e};defer m.Close()
+-	for id,n:=range nodes{for sid:=range n.sources{if _,e=m.Exec(s.scope,id,sid,now);e!=nil{return e}}}
+-	return tx.Commit()
+-}
+-type LabDBStats struct{
+-	Known int `json:"known"`
+-	Alive int `json:"alive"`
+-	Observations int `json:"observations"`
+-	QualityObservations int `json:"quality_observations"`
+-	Runs int `json:"runs"`
+-	Bytes int64 `json:"bytes"`
+-}
+-func ReadLabDBStats(base string,c *LabControl)(LabDBStats,error){
+-	var out LabDBStats
+-	path:=filepath.Join(base,"lab.sqlite")
+-	st,e:=os.Stat(path);if os.IsNotExist(e){return out,nil};if e!=nil{return out,e};out.Bytes=st.Size()
+-	if st,e:=os.Stat(path+"-wal");e==nil{out.Bytes+=st.Size()}
+-	db,e:=sql.Open("sqlite",path);if e!=nil{return out,e};defer db.Close();db.SetMaxOpenConns(1)
+-	if _,e=db.Exec("PRAGMA busy_timeout=1000");e!=nil{return out,e}
+-	scope:=labScope(c)
+-	if e=db.QueryRow("SELECT count(*),coalesce(sum(alive),0) FROM nodes WHERE scope=?",scope).Scan(&out.Known,&out.Alive);e!=nil{return out,e}
+-	e=db.QueryRow("SELECT count(*),count(quality),count(DISTINCT run) FROM observations WHERE scope=?",scope).Scan(&out.Observations,&out.QualityObservations,&out.Runs)
+-	return out,e
+-}
+-
+-type LabNodeRow struct{
+-	ID string `json:"id"`
+-	Server string `json:"server"`
+-	Protocol string `json:"protocol"`
+-	Checked int64 `json:"checked"`
+-	Alive bool `json:"alive"`
+-	Reason string `json:"reason"`
+-	LatencyMS int64 `json:"latency_ms"`
+-	Quality json.RawMessage `json:"quality"`
+-}
+-func ReadLabNodes(base string,c *LabControl,filter,query string,offset int)([]LabNodeRow,error){
+-	out:=make([]LabNodeRow,0,100)
+-	path:=filepath.Join(base,"lab.sqlite");if _,e:=os.Stat(path);os.IsNotExist(e){return out,nil}else if e!=nil{return nil,e}
+-	db,e:=sql.Open("sqlite",path);if e!=nil{return nil,e};defer db.Close();db.SetMaxOpenConns(1)
+-	if _,e=db.Exec("PRAGMA busy_timeout=2000");e!=nil{return nil,e}
+-	condition:="";switch filter{case "alive":condition=" AND n.alive=1";case "failed":condition=" AND n.alive=0";case "quality":condition=" AND json_extract(o.quality,'$.stage')='passed'";case "","all":default:return nil,fmt.Errorf("invalid node filter")}
+-	if offset<0||offset>10000000{return nil,fmt.Errorf("invalid offset")}
+-	rows,e:=db.Query("SELECT n.id,coalesce(json_extract(n.config,'$.server'),''),coalesce(json_extract(n.config,'$.type'),''),n.last_check,n.alive,n.reason,n.latency_ms,o.quality FROM nodes n LEFT JOIN observations o ON o.rowid=(SELECT rowid FROM observations WHERE scope=n.scope AND id=n.id ORDER BY checked DESC,rowid DESC LIMIT 1) WHERE n.scope=? AND (instr(lower(coalesce(json_extract(n.config,'$.server'),'')),lower(?))>0 OR instr(n.id,?)>0 OR instr(lower(coalesce(json_extract(n.config,'$.type'),'')),lower(?))>0)"+condition+" ORDER BY n.last_check DESC,n.id LIMIT 100 OFFSET ?",labScope(c),query,query,query,offset)
+-	if e!=nil{return nil,e};defer rows.Close()
+-	for rows.Next(){var v LabNodeRow;var q []byte;if e=rows.Scan(&v.ID,&v.Server,&v.Protocol,&v.Checked,&v.Alive,&v.Reason,&v.LatencyMS,&q);e!=nil{return nil,e};if json.Valid(q){v.Quality=json.RawMessage(q)};out=append(out,v)}
+-	return out,rows.Err()
+-}
+-
+-func labQualityPolicy(c *LabControl)string{
+-	if c.Quality==nil{return ""}
+-	q:=*c.Quality
+-	q.NameTemplate="";q.PreferredCountries=nil;q.Profiles=nil
+-	raw,_:=json.Marshal(q);h:=sha256.Sum256(raw);return hex.EncodeToString(h[:])
+-}
+-type LabObservation struct{
+-	Run string `json:"run"`
+-	Checked int64 `json:"checked"`
+-	Alive bool `json:"alive"`
+-	Reason string `json:"reason"`
+-	LatencyMS int64 `json:"latency_ms"`
+-	Quality json.RawMessage `json:"quality"`
+-}
+-type LabNodeHistory struct{
+-	Rows []LabObservation `json:"rows"`
+-	PrimarySamples int `json:"primary_samples"`
+-	PrimaryPassed int `json:"primary_passed"`
+-	QualitySamples int `json:"quality_samples"`
+-	QualityPassed int `json:"quality_passed"`
+-	MedianMbps float64 `json:"median_mbps"`
+-}
+-func ReadLabNodeHistory(base string,c *LabControl,id string)(LabNodeHistory,error){
+-	out:=LabNodeHistory{Rows:make([]LabObservation,0,30)}
+-	if _,e:=hex.DecodeString(id);len(id)!=64||e!=nil{return out,fmt.Errorf("invalid config ID")}
+-	path:=filepath.Join(base,"lab.sqlite");if _,e:=os.Stat(path);os.IsNotExist(e){return out,nil}else if e!=nil{return out,e}
+-	db,e:=sql.Open("sqlite",path);if e!=nil{return out,e};defer db.Close();db.SetMaxOpenConns(1)
+-	if _,e=db.Exec("PRAGMA busy_timeout=2000");e!=nil{return out,e}
+-	rows,e:=db.Query("SELECT run,checked,alive,reason,latency_ms,quality FROM observations WHERE scope=? AND id=? ORDER BY checked DESC,rowid DESC LIMIT 30",labScope(c),id)
+-	if e!=nil{return out,e};defer rows.Close()
+-	policy:=labQualityPolicy(c);speeds:=make([]float64,0,30)
+-	for rows.Next(){var v LabObservation;var raw []byte
+-		if e=rows.Scan(&v.Run,&v.Checked,&v.Alive,&v.Reason,&v.LatencyMS,&raw);e!=nil{return out,e}
+-		out.PrimarySamples++;if v.Alive{out.PrimaryPassed++}
+-		if json.Valid(raw){
+-			v.Quality=json.RawMessage(raw)
+-			var q struct{Policy string `json:"policy"`; Stage string `json:"stage"`; Speed float64 `json:"large_mbps"`}
+-			if json.Unmarshal(raw,&q)==nil&&q.Policy==policy&&policy!=""&&q.Stage!=""&&q.Stage!="ready_speed"{
+-				out.QualitySamples++;if q.Stage=="passed"{out.QualityPassed++};if q.Speed>0{speeds=append(speeds,q.Speed)}
+-			}
+-		}
+-		out.Rows=append(out.Rows,v)
+-	}
+-	if e=rows.Err();e!=nil{return out,e}
+-	if len(speeds)>0{sort.Float64s(speeds);m:=len(speeds)/2;out.MedianMbps=speeds[m];if len(speeds)%2==0{out.MedianMbps=(speeds[m-1]+speeds[m])/2}}
+-	return out,nil
+-}
++package check
++
++import (
++	"crypto/sha256"
++	"database/sql"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sort"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++	_ "modernc.org/sqlite"
++)
++
++// Each completed primary or quality observation is committed before the worker
++// advances. WAL recovery preserves committed results across process crashes.
++// No API exposes the connection configuration blobs.
++type labStore struct{ db *sql.DB; scope,run,policy string; initial,limit int }
++func openLabStore(base string,c *LabControl,run string)(*labStore,error){
++	if c==nil{return nil,fmt.Errorf("missing lab settings")}
++	path:=filepath.Join(base,"lab.sqlite")
++	// Create with private permissions before the driver opens it.
++	f,e:=os.OpenFile(path,os.O_CREATE|os.O_RDWR,0600);if e!=nil{return nil,e};f.Close()
++	db,e:=sql.Open("sqlite",path);if e!=nil{return nil,e}
++	db.SetMaxOpenConns(1)
++	fail:=func(err error)(*labStore,error){db.Close();return nil,err}
++	for _,s:=range []string{
++		"PRAGMA busy_timeout=5000","PRAGMA journal_mode=WAL","PRAGMA synchronous=FULL",
++		"CREATE TABLE IF NOT EXISTS nodes(scope TEXT NOT NULL,id TEXT NOT NULL,config BLOB NOT NULL,last_check INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,failures INTEGER NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,id))",
++		"CREATE TABLE IF NOT EXISTS observations(scope TEXT NOT NULL,run TEXT NOT NULL,id TEXT NOT NULL,checked INTEGER NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,latency_ms INTEGER NOT NULL DEFAULT 0,quality BLOB,PRIMARY KEY(scope,run,id))",
++		"CREATE TABLE IF NOT EXISTS sources(scope TEXT NOT NULL,id TEXT NOT NULL,url TEXT NOT NULL,status TEXT NOT NULL,parsed INTEGER NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id))",
++		"CREATE TABLE IF NOT EXISTS memberships(scope TEXT NOT NULL,id TEXT NOT NULL,source TEXT NOT NULL,last_seen INTEGER NOT NULL,PRIMARY KEY(scope,id,source))",
++		"CREATE INDEX IF NOT EXISTS observations_time ON observations(scope,checked)",
++		"CREATE INDEX IF NOT EXISTS observations_node ON observations(scope,id,checked DESC)",
++		"CREATE TABLE IF NOT EXISTS legacy_imports(scope TEXT PRIMARY KEY, digest TEXT NOT NULL, finished INTEGER NOT NULL, total INTEGER NOT NULL, alive INTEGER NOT NULL)",
++		"CREATE TABLE IF NOT EXISTS legacy_nodes(scope TEXT NOT NULL,id TEXT NOT NULL,protocol TEXT NOT NULL,server TEXT NOT NULL,port TEXT NOT NULL,alive INTEGER NOT NULL,reason TEXT NOT NULL,latency_ms INTEGER NOT NULL,PRIMARY KEY(scope,id))",
++		"CREATE TABLE IF NOT EXISTS legacy_sources(scope TEXT NOT NULL,id TEXT NOT NULL,url TEXT NOT NULL,status TEXT NOT NULL,parsed INTEGER NOT NULL,PRIMARY KEY(scope,id))",
++		"CREATE TABLE IF NOT EXISTS legacy_memberships(scope TEXT NOT NULL,id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(scope,id,source))",
++	}{if _,e=db.Exec(s);e!=nil{return fail(e)}}
++	return &labStore{db:db,scope:labScope(c),run:run,policy:labQualityPolicy(c),initial:c.FailureRetryMinutes,limit:c.FailureMaxMinutes},nil
++}
++func labScope(c *LabControl)string{
++	// Quality thresholds are deliberately excluded: only primary failures are deferred.
++	v:=fmt.Sprintf("%s|%s|strict=%t|timeout=%d",c.NetworkID,config.GlobalConfig.AliveTestUrl,c.Quality!=nil,config.GlobalConfig.Timeout)
++	h:=sha256.Sum256([]byte(v));return hex.EncodeToString(h[:])
++}
++func(s *labStore)close(){s.db.Close()}
++func retryDelay(initial,limit,failures int)time.Duration{
++	n:=initial
++	for i:=1;i<failures&&n<limit;i++{n=min(n*2,limit)}
++	return time.Duration(n)*time.Minute
++}
++func(s *labStore)due(id string,now time.Time)(bool,bool,error){
++	due,known,_,e:=s.classify(id,now)
++	return due,known,e
++}
++// Priority 2: last quality pass; 1: last primary pass; 0: new or failed.
++func(s *labStore)classify(id string,now time.Time)(bool,bool,uint8,error){
++	var alive,failures int;var last int64
++	e:=s.db.QueryRow("SELECT alive,failures,last_check FROM nodes WHERE scope=? AND id=?",s.scope,id).Scan(&alive,&failures,&last)
++	if e==sql.ErrNoRows{return s.legacyClassify(id,now)};if e!=nil{return true,false,0,e}
++	if alive!=0{
++		var stage string
++		e=s.db.QueryRow("SELECT coalesce(json_extract(quality,'$.stage'),'') FROM observations WHERE scope=? AND id=? ORDER BY checked DESC,rowid DESC LIMIT 1",s.scope,id).Scan(&stage)
++		if e!=nil&&e!=sql.ErrNoRows{return true,true,1,e}
++		if stage=="passed"{return true,true,2,nil}
++		return true,true,1,nil
++	}
++	return !now.Before(time.Unix(last,0).Add(retryDelay(s.initial,s.limit,failures))),true,0,nil
++}
++func(s *labStore)probe(id string,p map[string]any,reason string,now time.Time)error{
++	if id==""{return nil}
++	// Local DB contains credentials: never export it with diagnostic reports.
++	raw,e:=json.Marshal(p);if e!=nil{return e}
++	alive:=0;if reason==""{alive=1}
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
++	_,e=tx.Exec("INSERT INTO nodes(scope,id,config,last_check,alive,reason,failures) VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET config=excluded.config,last_check=excluded.last_check,alive=excluded.alive,reason=excluded.reason,failures=CASE WHEN excluded.alive=1 THEN 0 ELSE nodes.failures+1 END,latency_ms=0",s.scope,id,raw,now.Unix(),alive,reason,1-alive);if e!=nil{return e}
++	_,e=tx.Exec("INSERT INTO observations(scope,run,id,checked,alive,reason) VALUES(?,?,?,?,?,?) ON CONFLICT(scope,run,id) DO UPDATE SET checked=excluded.checked,alive=excluded.alive,reason=excluded.reason",s.scope,s.run,id,now.Unix(),alive,reason);if e!=nil{return e}
++	return tx.Commit()
++}
++func(s *labStore)latency(id string,ms int64)error{
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
++	if _,e=tx.Exec("UPDATE nodes SET latency_ms=? WHERE scope=? AND id=?",ms,s.scope,id);e!=nil{return e}
++	if _,e=tx.Exec("UPDATE observations SET latency_ms=? WHERE scope=? AND run=? AND id=?",ms,s.scope,s.run,id);e!=nil{return e}
++	return tx.Commit()
++}
++func(s *labStore)quality(id string,o qualityOutcome)error{
++	raw,e:=json.Marshal(map[string]any{"policy":s.policy,"stage":o.stage,"content":o.content,"repeats":o.repeats,"small_mbps":o.small,"large_mbps":o.large,"header_ms":o.ttfbMS,"body_mbps":o.bodyMbps,"targets":o.targets,"failure":o.failure,"primary_mbps":o.primary,"secondary_mbps":o.secondary,"country":o.country,"egress_ip":o.egressIP,"independent_egress":o.verifiedIP,"asn":o.asn,"egress_verification":o.egressState});if e!=nil{return e}
++	_,e=s.db.Exec("UPDATE observations SET quality=? WHERE scope=? AND run=? AND id=?",raw,s.scope,s.run,id)
++	return e
++}
++func(s *labStore)memberships(nodes map[string]*auditNode,sources map[string]*auditSource)error{
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback();now:=time.Now().Unix()
++	src,e:=tx.Prepare("INSERT INTO sources VALUES(?,?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET url=excluded.url,status=excluded.status,parsed=excluded.parsed,last_seen=excluded.last_seen");if e!=nil{return e};defer src.Close()
++	for id,x:=range sources{if _,e=src.Exec(s.scope,id,x.url,x.status,x.parsed,now);e!=nil{return e}}
++	m,e:=tx.Prepare("INSERT INTO memberships VALUES(?,?,?,?) ON CONFLICT(scope,id,source) DO UPDATE SET last_seen=excluded.last_seen");if e!=nil{return e};defer m.Close()
++	for id,n:=range nodes{for sid:=range n.sources{if _,e=m.Exec(s.scope,id,sid,now);e!=nil{return e}}}
++	return tx.Commit()
++}
++type LabDBStats struct{
++	Known int `json:"known"`
++	Alive int `json:"alive"`
++	Observations int `json:"observations"`
++	QualityObservations int `json:"quality_observations"`
++	Runs int `json:"runs"`
++	Bytes int64 `json:"bytes"`
++	Historical int `json:"historical"`
++	HistoricalAlive int `json:"historical_alive"`
++	HistoricalFinished int64 `json:"historical_finished"`
++}
++func ReadLabDBStats(base string,c *LabControl)(LabDBStats,error){
++	var out LabDBStats
++	path:=filepath.Join(base,"lab.sqlite")
++	st,e:=os.Stat(path);if os.IsNotExist(e){return out,nil};if e!=nil{return out,e};out.Bytes=st.Size()
++	if st,e:=os.Stat(path+"-wal");e==nil{out.Bytes+=st.Size()}
++	db,e:=sql.Open("sqlite",path);if e!=nil{return out,e};defer db.Close();db.SetMaxOpenConns(1)
++	if _,e=db.Exec("PRAGMA busy_timeout=1000");e!=nil{return out,e}
++	scope:=labScope(c)
++	if e=db.QueryRow("SELECT count(*),coalesce(sum(alive),0) FROM nodes WHERE scope=?",scope).Scan(&out.Known,&out.Alive);e!=nil{return out,e}
++	e=db.QueryRow("SELECT count(*),count(quality),count(DISTINCT run) FROM observations WHERE scope=?",scope).Scan(&out.Observations,&out.QualityObservations,&out.Runs)
++	if e!=nil{return out,e}
++	// r12 databases do not have the legacy table before the first r13 round.
++	var exists int
++	if e=db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='legacy_imports'").Scan(&exists);e!=nil{return out,e}
++	if exists!=0{
++		e=db.QueryRow("SELECT total,alive,finished FROM legacy_imports WHERE scope=?",scope).Scan(&out.Historical,&out.HistoricalAlive,&out.HistoricalFinished)
++		if e==sql.ErrNoRows{e=nil}
++	}
++	return out,e
++}
++
++type LabNodeRow struct{
++	ID string `json:"id"`
++	Server string `json:"server"`
++	Protocol string `json:"protocol"`
++	Checked int64 `json:"checked"`
++	Alive bool `json:"alive"`
++	Reason string `json:"reason"`
++	LatencyMS int64 `json:"latency_ms"`
++	Quality json.RawMessage `json:"quality"`
++}
++func ReadLabNodes(base string,c *LabControl,filter,query string,offset int)([]LabNodeRow,error){
++	out:=make([]LabNodeRow,0,100)
++	path:=filepath.Join(base,"lab.sqlite");if _,e:=os.Stat(path);os.IsNotExist(e){return out,nil}else if e!=nil{return nil,e}
++	db,e:=sql.Open("sqlite",path);if e!=nil{return nil,e};defer db.Close();db.SetMaxOpenConns(1)
++	if _,e=db.Exec("PRAGMA busy_timeout=2000");e!=nil{return nil,e}
++	condition:="";switch filter{case "alive":condition=" AND n.alive=1";case "failed":condition=" AND n.alive=0";case "quality":condition=" AND json_extract(o.quality,'$.stage')='passed'";case "","all":default:return nil,fmt.Errorf("invalid node filter")}
++	if offset<0||offset>10000000{return nil,fmt.Errorf("invalid offset")}
++	rows,e:=db.Query("SELECT n.id,coalesce(json_extract(n.config,'$.server'),''),coalesce(json_extract(n.config,'$.type'),''),n.last_check,n.alive,n.reason,n.latency_ms,o.quality FROM nodes n LEFT JOIN observations o ON o.rowid=(SELECT rowid FROM observations WHERE scope=n.scope AND id=n.id ORDER BY checked DESC,rowid DESC LIMIT 1) WHERE n.scope=? AND (instr(lower(coalesce(json_extract(n.config,'$.server'),'')),lower(?))>0 OR instr(n.id,?)>0 OR instr(lower(coalesce(json_extract(n.config,'$.type'),'')),lower(?))>0)"+condition+" ORDER BY n.last_check DESC,n.id LIMIT 100 OFFSET ?",labScope(c),query,query,query,offset)
++	if e!=nil{return nil,e};defer rows.Close()
++	for rows.Next(){var v LabNodeRow;var q []byte;if e=rows.Scan(&v.ID,&v.Server,&v.Protocol,&v.Checked,&v.Alive,&v.Reason,&v.LatencyMS,&q);e!=nil{return nil,e};if json.Valid(q){v.Quality=json.RawMessage(q)};out=append(out,v)}
++	return out,rows.Err()
++}
++
++func labQualityPolicy(c *LabControl)string{
++	if c.Quality==nil{return ""}
++	q:=*c.Quality
++	q.NameTemplate="";q.PreferredCountries=nil;q.Profiles=nil
++	raw,_:=json.Marshal(q);h:=sha256.Sum256(raw);return hex.EncodeToString(h[:])
++}
++type LabObservation struct{
++	Run string `json:"run"`
++	Checked int64 `json:"checked"`
++	Alive bool `json:"alive"`
++	Reason string `json:"reason"`
++	LatencyMS int64 `json:"latency_ms"`
++	Quality json.RawMessage `json:"quality"`
++}
++type LabNodeHistory struct{
++	Rows []LabObservation `json:"rows"`
++	PrimarySamples int `json:"primary_samples"`
++	PrimaryPassed int `json:"primary_passed"`
++	QualitySamples int `json:"quality_samples"`
++	QualityPassed int `json:"quality_passed"`
++	MedianMbps float64 `json:"median_mbps"`
++}
++func ReadLabNodeHistory(base string,c *LabControl,id string)(LabNodeHistory,error){
++	out:=LabNodeHistory{Rows:make([]LabObservation,0,30)}
++	if _,e:=hex.DecodeString(id);len(id)!=64||e!=nil{return out,fmt.Errorf("invalid config ID")}
++	path:=filepath.Join(base,"lab.sqlite");if _,e:=os.Stat(path);os.IsNotExist(e){return out,nil}else if e!=nil{return out,e}
++	db,e:=sql.Open("sqlite",path);if e!=nil{return out,e};defer db.Close();db.SetMaxOpenConns(1)
++	if _,e=db.Exec("PRAGMA busy_timeout=2000");e!=nil{return out,e}
++	rows,e:=db.Query("SELECT run,checked,alive,reason,latency_ms,quality FROM observations WHERE scope=? AND id=? ORDER BY checked DESC,rowid DESC LIMIT 30",labScope(c),id)
++	if e!=nil{return out,e};defer rows.Close()
++	policy:=labQualityPolicy(c);speeds:=make([]float64,0,30)
++	for rows.Next(){var v LabObservation;var raw []byte
++		if e=rows.Scan(&v.Run,&v.Checked,&v.Alive,&v.Reason,&v.LatencyMS,&raw);e!=nil{return out,e}
++		out.PrimarySamples++;if v.Alive{out.PrimaryPassed++}
++		if json.Valid(raw){
++			v.Quality=json.RawMessage(raw)
++			var q struct{Policy string `json:"policy"`; Stage string `json:"stage"`; Speed float64 `json:"large_mbps"`}
++			if json.Unmarshal(raw,&q)==nil&&q.Policy==policy&&policy!=""&&q.Stage!=""&&q.Stage!="ready_speed"{
++				out.QualitySamples++;if q.Stage=="passed"{out.QualityPassed++};if q.Speed>0{speeds=append(speeds,q.Speed)}
++			}
++		}
++		out.Rows=append(out.Rows,v)
++	}
++	if e=rows.Err();e!=nil{return out,e}
++	if len(speeds)>0{sort.Float64s(speeds);m:=len(speeds)/2;out.MedianMbps=speeds[m];if len(speeds)%2==0{out.MedianMbps=(speeds[m-1]+speeds[m])/2}}
++	return out,nil
++}
+diff --git a/check/source_audit.go b/check/source_audit.go
+--- a/check/source_audit.go
++++ b/check/source_audit.go
+@@ -1,320 +1,323 @@
+-package check
+-
+-import (
+-	"encoding/csv"
+-	"encoding/hex"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+-	"net/http"
+-	"net/url"
+-	"os"
+-	"path/filepath"
+-	"sort"
+-	"strconv"
+-	"strings"
+-	"sync"
+-	"time"
+-
+-	"github.com/beck-8/subs-check/config"
+-	proxyutils "github.com/beck-8/subs-check/proxy"
+-)
+-
+-type auditSource struct {
+-	url, status string
+-	parsed int
+-}
+-type auditNode struct {
+-	protocol, network, server, port string
+-	sources map[string]struct{}
+-	checked, alive, measured bool
+-	reason string
+-	latency int64
+-	speed int
+-	priority uint8
+-}
+-type sourceAudit struct {
+-	dir string
+-	start time.Time
+-	mu sync.Mutex
+-	sources map[string]*auditSource
+-	nodes map[string]*auditNode
+-	unidentified int
+-	previousFailures map[string]struct{}
+-	control *LabControl
+-	quality *qualitySettings
+-	qualityResults map[string]qualityOutcome
+-	store *labStore
+-	storeErr error
+-}
+-
+-func newSourceAudit(base string) (*sourceAudit, error) {
+-	if base == "" { return nil, nil }
+-	previous, err := loadPreviousFailures(os.Getenv("SUB_CHECK_HISTORY_DIR"), time.Now())
+-	if err != nil { return nil, err }
+-	control,err:=ReadLabControl()
+-	if err!=nil{return nil,err}
+-	quality:=control.Quality
+-	if err := os.MkdirAll(base, 0700); err != nil { return nil, err }
+-	dir, err := os.MkdirTemp(base, "run-"+time.Now().UTC().Format("20060102-150405")+"-")
+-	if err != nil { return nil, err }
+-	store,err:=openLabStore(base,control,filepath.Base(dir))
+-	if err!=nil{return nil,err}
+-	return &sourceAudit{store:store,dir:dir, start:time.Now(), sources:map[string]*auditSource{}, nodes:map[string]*auditNode{}, previousFailures:previous, control:control, quality:quality, qualityResults:map[string]qualityOutcome{}}, nil
+-}
+-
+-func (a *sourceAudit) source(raw, status string, count int) {
+-	if a == nil { return }
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	id := sourceID(raw)
+-	display := raw
+-	if u, err := url.Parse(raw); err == nil {
+-		u.User = nil
+-		u.Fragment = ""
+-		if u.RawQuery != "" { u.RawQuery = ""; u.ForceQuery = false; display = u.String()+" [query omitted]" } else { display = u.String() }
+-	}
+-	a.sources[id] = &auditSource{url:display, status:status, parsed:count}
+-}
+-
+-func auditField(v any) string {
+-	if v == nil { return "" }
+-	return fmt.Sprint(v)
+-}
+-
+-func (a *sourceAudit) add(p map[string]any) {
+-	server, _ := p["server"].(string)
+-	id := proxyutils.ConfigID(p)
+-	if server == "" || id == "" { a.unidentified++; return }
+-	raw, _ := p["sub_url"].(string)
+-	sid := sourceID(raw)
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	if a.sources[sid] == nil { a.sources[sid] = &auditSource{status:"history_or_unknown"} }
+-	n := a.nodes[id]
+-	if n == nil {
+-		n = &auditNode{protocol:auditField(p["type"]), network:auditField(p["network"]), server:server, port:auditField(p["port"]), sources:map[string]struct{}{}}
+-		a.nodes[id] = n
+-	}
+-	n.sources[sid] = struct{}{}
+-}
+-
+-// A previous failure is a scheduling decision, not a fresh test result.
+-// A previous successful node must always be rechecked.
+-func (a *sourceAudit) deferPreviousFailure(p map[string]any) bool {
+-	if a == nil { return false }
+-	id := proxyutils.ConfigID(p)
+-	_,old:=a.previousFailures[id]
+-	deferIt:=old
+-	if a.store!=nil {
+-		due,known,priority,e:=a.store.classify(id,time.Now())
+-		if e!=nil{a.rememberStoreError(e);return false}
+-		if n:=a.nodes[id];n!=nil{n.priority=priority}
+-		if known{deferIt=!due}
+-	}
+-	if !deferIt||(a.control!=nil&&a.control.ForceFull){return false}
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	n := a.nodes[id]
+-	if n == nil { return false }
+-	n.reason = "deferred_previous_failure"
+-	return true
+-}
+-
+-// Import one fully checked round from the same lab/network. Reports with
+-// unidentified input records are allowed only if every identified row was checked.
+-// Expired history fails open (all candidates are tested).
+-func loadPreviousFailures(dir string, now time.Time) (map[string]struct{}, error) {
+-	if dir == "" { return nil, nil }
+-	data, err := os.ReadFile(filepath.Join(dir,"status.json"))
+-	if err != nil { return nil, err }
+-	var s struct {
+-		Finished time.Time `json:"finished"`
+-		Unique int `json:"unique"`
+-		Checked int `json:"checked"`
+-		Alive int `json:"alive"`
+-	}
+-	if err := json.Unmarshal(data,&s); err != nil { return nil, err }
+-	if s.Finished.IsZero() || s.Finished.After(now.Add(5*time.Minute)) || s.Unique <= 0 || s.Checked != s.Unique || s.Alive < 0 || s.Alive > s.Checked {
+-		return nil, fmt.Errorf("history is not a fully checked identified round")
+-	}
+-	if now.Sub(s.Finished) > 24*time.Hour { return nil,nil }
+-	f,err:=os.Open(filepath.Join(dir,"nodes.csv"))
+-	if err!=nil{return nil,err}
+-	defer f.Close()
+-	r:=csv.NewReader(f)
+-	header,err:=r.Read()
+-	if err!=nil{return nil,err}
+-	if len(header)<8 || strings.TrimPrefix(header[0],"\ufeff")!="config_id" || header[5]!="checked" || header[6]!="alive" || header[7]!="reason" {
+-		return nil,fmt.Errorf("invalid history CSV header")
+-	}
+-	seen:=make(map[string]struct{},s.Unique)
+-	failed:=make(map[string]struct{},s.Checked-s.Alive)
+-	alive:=0
+-	for {
+-		row,err:=r.Read()
+-		if err==io.EOF{break}
+-		if err!=nil{return nil,err}
+-		id:=row[0]
+-		if _,err:=hex.DecodeString(id); len(id)!=64 || err!=nil || row[5]!="true" { return nil,fmt.Errorf("invalid history row") }
+-		if _,ok:=seen[id];ok{return nil,fmt.Errorf("duplicate history ID")}
+-		seen[id]=struct{}{}
+-		switch row[6] {
+-		case "true": alive++
+-		case "false":
+-			if row[7]=="" || row[7]=="deferred_previous_failure" {return nil,fmt.Errorf("missing historical failure")}
+-			failed[id]=struct{}{}
+-		default:return nil,fmt.Errorf("invalid history result")
+-		}
+-	}
+-	if len(seen)!=s.Unique || alive!=s.Alive {return nil,fmt.Errorf("history counts mismatch")}
+-	return failed,nil
+-}
+-
+-func (a *sourceAudit) probe(p map[string]any, failure string) {
+-	id := proxyutils.ConfigID(p)
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	if n := a.nodes[id]; n != nil { n.checked = true; n.alive = failure == ""; n.reason = failure }
+-	if a.store!=nil{if e:=a.store.probe(id,p,failure,time.Now());e!=nil&&a.storeErr==nil{a.storeErr=e}}
+-}
+-
+-func (a *sourceAudit) latency(p map[string]any, d time.Duration) {
+-	id := proxyutils.ConfigID(p)
+-	a.mu.Lock()
+-	defer a.mu.Unlock()
+-	if n := a.nodes[id]; n != nil { n.latency = d.Milliseconds() }
+-	if a.store!=nil{if e:=a.store.latency(id,d.Milliseconds());e!=nil&&a.storeErr==nil{a.storeErr=e}}
+-}
+-
+-func (n *auditNode) fast() bool { return n.alive && n.measured && n.speed >= 250 && n.latency <= 1500 }
+-
+-func auditSpeed(client *http.Client, target string) (int, error) {
+-	u, err := url.Parse(target)
+-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil { return 0, fmt.Errorf("invalid HTTPS speed URL") }
+-	expected := int64(config.GlobalConfig.DownloadMB) << 20
+-	if expected <= 0 || expected > 32<<20 { return 0, fmt.Errorf("invalid speed payload size") }
+-	timeout := time.Duration(config.GlobalConfig.DownloadTimeout)*time.Second
+-	if timeout <= 0 { timeout = 15*time.Second }
+-	c := *client
+-	c.Timeout = timeout
+-	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+-	req, err := http.NewRequest(http.MethodGet, target, nil)
+-	if err != nil { return 0, err }
+-	req.Header.Set("Accept-Encoding", "identity")
+-	start := time.Now()
+-	resp, err := c.Do(req)
+-	if err != nil { return 0, err }
+-	defer resp.Body.Close()
+-	if resp.StatusCode != http.StatusOK { return 0, fmt.Errorf("unexpected speed HTTP status: %d", resp.StatusCode) }
+-	if resp.ContentLength >= 0 && resp.ContentLength != expected { return 0, fmt.Errorf("unexpected content length") }
+-	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, expected+1))
+-	if err != nil || n != expected { return 0, fmt.Errorf("incomplete or unexpected speed payload") }
+-	return int(float64(n)/1024/time.Since(start).Seconds()), nil
+-}
+-
+-type auditCounts struct { unique, checked, alive, measured, fast, exclusiveAlive, exclusiveFast int }
+-
+-func auditSafe(s string) string {
+-	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
+-	t := strings.TrimSpace(s)
+-	if t != "" && strings.ContainsRune("=+-@", rune(t[0])) { return "'"+s }
+-	return s
+-}
+-
+-func writeAuditCSV(path string, header []string, emit func(func([]string) error) error) error {
+-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+-	if err != nil { return err }
+-	defer f.Close()
+-	if _, err := f.WriteString("\ufeff"); err != nil { return err }
+-	w := csv.NewWriter(f)
+-	if err := w.Write(header); err != nil { return err }
+-	err = emit(func(row []string) error {
+-		for i := range row { row[i] = auditSafe(row[i]) }
+-		return w.Write(row)
+-	})
+-	w.Flush()
+-	if err != nil { return err }
+-	if err := w.Error(); err != nil { return err }
+-	return f.Close()
+-}
+-
+-func (a *sourceAudit) rememberStoreError(e error){a.mu.Lock();defer a.mu.Unlock();if a.storeErr==nil{a.storeErr=e}}
+-func (a *sourceAudit) finish(results []Result, roundErr error) error {
+-	if a.store!=nil{defer a.store.close();if e:=a.store.memberships(a.nodes,a.sources);e!=nil&&a.storeErr==nil{a.storeErr=e}}
+-	if a.storeErr!=nil{return fmt.Errorf("persistent result storage: %w",a.storeErr)}
+-	for _, r := range results {
+-		if n := a.nodes[proxyutils.ConfigID(r.Proxy)]; n != nil {
+-			n.latency = r.Latency.Milliseconds()
+-			n.measured, n.speed = r.SpeedMeasured, r.Speed
+-		}
+-	}
+-	counts := map[string]*auditCounts{}
+-	for sid := range a.sources { counts[sid] = &auditCounts{} }
+-	ids := make([]string,0,len(a.nodes))
+-	checked, alive, measured, fast, deferred := 0,0,0,0,0
+-	failures:=map[string]int{}
+-	protocols:=map[string]*[3]int{}
+-	latencyHistogram:=make([]int,6)
+-	sourceStatus:=map[string]int{}
+-	parsed:=0
+-	for _,s:=range a.sources{sourceStatus[s.status]++;parsed+=s.parsed}
+-	for id,n := range a.nodes {
+-		ids = append(ids,id)
+-		if n.checked { checked++ } else if n.reason=="deferred_previous_failure" { deferred++ }
+-		proto:=n.protocol;if proto==""{proto="unknown"}
+-		pc:=protocols[proto];if pc==nil{pc=&[3]int{};protocols[proto]=pc}
+-		if n.checked{pc[0]++;if !n.alive{failures[n.reason]++}}else if n.reason=="deferred_previous_failure"{pc[2]++}
+-		if n.alive { alive++;pc[1]++;idx:=0;for _,v:=range []int64{250,500,1000,2000,5000}{if n.latency>=v{idx++}};latencyHistogram[idx]++ }
+-		if n.measured { measured++ }
+-		if n.fast() { fast++ }
+-		for sid := range n.sources {
+-			c := counts[sid]; c.unique++
+-			if n.checked { c.checked++ }
+-			if n.alive { c.alive++; if len(n.sources)==1 { c.exclusiveAlive++ } }
+-			if n.measured { c.measured++ }
+-			if n.fast() { c.fast++; if len(n.sources)==1 { c.exclusiveFast++ } }
+-		}
+-	}
+-	sort.Strings(ids)
+-	sids := make([]string,0,len(counts))
+-	for sid := range counts { sids=append(sids,sid) }
+-	sort.Slice(sids,func(i,j int)bool{
+-		x,y:=counts[sids[i]],counts[sids[j]]
+-		if x.exclusiveFast!=y.exclusiveFast { return x.exclusiveFast>y.exclusiveFast }
+-		if x.exclusiveAlive!=y.exclusiveAlive { return x.exclusiveAlive>y.exclusiveAlive }
+-		if x.alive!=y.alive { return x.alive>y.alive }
+-		return sids[i]<sids[j]
+-	})
+-	atoi:=strconv.Itoa
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"sources.csv"),[]string{"source_id","url","status","parsed","unique","checked","alive","alive_percent","speed_measured","fast","exclusive_alive","exclusive_fast"},func(write func([]string)error)error{
+-		for _,sid:=range sids{
+-			s,c:=a.sources[sid],counts[sid]
+-			pct:=""
+-			if c.checked>0 { pct=fmt.Sprintf("%.2f",100*float64(c.alive)/float64(c.checked)) }
+-			if err:=write([]string{sid,s.url,s.status,atoi(s.parsed),atoi(c.unique),atoi(c.checked),atoi(c.alive),pct,atoi(c.measured),atoi(c.fast),atoi(c.exclusiveAlive),atoi(c.exclusiveFast)});err!=nil{return err}
+-		}
+-		return nil
+-	});err!=nil{return err}
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"nodes.csv"),[]string{"config_id","protocol","transport","server","port","checked","alive","reason","latency_ms","speed_KiB_s","speed_measured","fast","source_count"},func(write func([]string)error)error{
+-		for _,id:=range ids{
+-			n:=a.nodes[id];lat,speed:="",""
+-			if n.alive{lat=strconv.FormatInt(n.latency,10)}
+-			if n.measured{speed=atoi(n.speed)}
+-			if err:=write([]string{id,n.protocol,n.network,n.server,n.port,strconv.FormatBool(n.checked),strconv.FormatBool(n.alive),n.reason,lat,speed,strconv.FormatBool(n.measured),strconv.FormatBool(n.fast()),atoi(len(n.sources))});err!=nil{return err}
+-		}
+-		return nil
+-	});err!=nil{return err}
+-	if err:=writeAuditCSV(filepath.Join(a.dir,"memberships.csv"),[]string{"config_id","source_id"},func(write func([]string)error)error{
+-		for _,id:=range ids{for sid:=range a.nodes[id].sources{if err:=write([]string{id,sid});err!=nil{return err}}}
+-		return nil
+-	});err!=nil{return err}
+-	if a.quality != nil {
+-		if err := a.writeQuality(results,roundErr==nil && checked+deferred==len(ids)); err != nil { return err }
+-	}
+-	state:="complete"
+-	if roundErr!=nil || checked+deferred!=len(ids) || a.unidentified!=0 { state="incomplete" }
+-	data,err:=json.MarshalIndent(map[string]any{"state":state,"started":a.start,"finished":time.Now(),"sources":len(sids),"unique":len(ids),"checked":checked,"deferred_previous_failure":deferred,"alive":alive,"speed_measured":measured,"fast":fast,"unidentified":a.unidentified,"fast_min_KiB_s":250,"fast_max_latency_ms":1500,"parsed":parsed,"failure_reasons":failures,"protocols":protocols,"latency_histogram":latencyHistogram,"source_status":sourceStatus},"","  ")
+-	if err!=nil{return err}
+-	return os.WriteFile(filepath.Join(a.dir,"status.json"),data,0600)
+-}
++package check
++
++import (
++	"encoding/csv"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/beck-8/subs-check/config"
++	proxyutils "github.com/beck-8/subs-check/proxy"
++)
++
++type auditSource struct {
++	url, status string
++	parsed int
++}
++type auditNode struct {
++	protocol, network, server, port string
++	sources map[string]struct{}
++	checked, alive, measured bool
++	reason string
++	latency int64
++	speed int
++	priority uint8
++}
++type sourceAudit struct {
++	dir string
++	start time.Time
++	mu sync.Mutex
++	sources map[string]*auditSource
++	nodes map[string]*auditNode
++	unidentified int
++	previousFailures map[string]struct{}
++	control *LabControl
++	quality *qualitySettings
++	qualityResults map[string]qualityOutcome
++	store *labStore
++	storeErr error
++}
++
++func newSourceAudit(base string) (*sourceAudit, error) {
++	if base == "" { return nil, nil }
++	previous, err := loadPreviousFailures(os.Getenv("SUB_CHECK_HISTORY_DIR"), time.Now())
++	if err != nil { return nil, err }
++	control,err:=ReadLabControl()
++	if err!=nil{return nil,err}
++	quality:=control.Quality
++	if err := os.MkdirAll(base, 0700); err != nil { return nil, err }
++	dir, err := os.MkdirTemp(base, "run-"+time.Now().UTC().Format("20060102-150405")+"-")
++	if err != nil { return nil, err }
++	store,err:=openLabStore(base,control,filepath.Base(dir))
++	if err!=nil{return nil,err}
++	if importDir:=os.Getenv("SUB_CHECK_IMPORT_DIR");importDir!=""{
++		if err=store.importLegacy(importDir,time.Now());err!=nil{store.close();return nil,fmt.Errorf("historical import: %w",err)}
++	}
++	return &sourceAudit{store:store,dir:dir, start:time.Now(), sources:map[string]*auditSource{}, nodes:map[string]*auditNode{}, previousFailures:previous, control:control, quality:quality, qualityResults:map[string]qualityOutcome{}}, nil
++}
++
++func (a *sourceAudit) source(raw, status string, count int) {
++	if a == nil { return }
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	id := sourceID(raw)
++	display := raw
++	if u, err := url.Parse(raw); err == nil {
++		u.User = nil
++		u.Fragment = ""
++		if u.RawQuery != "" { u.RawQuery = ""; u.ForceQuery = false; display = u.String()+" [query omitted]" } else { display = u.String() }
++	}
++	a.sources[id] = &auditSource{url:display, status:status, parsed:count}
++}
++
++func auditField(v any) string {
++	if v == nil { return "" }
++	return fmt.Sprint(v)
++}
++
++func (a *sourceAudit) add(p map[string]any) {
++	server, _ := p["server"].(string)
++	id := proxyutils.ConfigID(p)
++	if server == "" || id == "" { a.unidentified++; return }
++	raw, _ := p["sub_url"].(string)
++	sid := sourceID(raw)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if a.sources[sid] == nil { a.sources[sid] = &auditSource{status:"history_or_unknown"} }
++	n := a.nodes[id]
++	if n == nil {
++		n = &auditNode{protocol:auditField(p["type"]), network:auditField(p["network"]), server:server, port:auditField(p["port"]), sources:map[string]struct{}{}}
++		a.nodes[id] = n
++	}
++	n.sources[sid] = struct{}{}
++}
++
++// A previous failure is a scheduling decision, not a fresh test result.
++// A previous successful node must always be rechecked.
++func (a *sourceAudit) deferPreviousFailure(p map[string]any) bool {
++	if a == nil { return false }
++	id := proxyutils.ConfigID(p)
++	_,old:=a.previousFailures[id]
++	deferIt:=old
++	if a.store!=nil {
++		due,known,priority,e:=a.store.classify(id,time.Now())
++		if e!=nil{a.rememberStoreError(e);return false}
++		if n:=a.nodes[id];n!=nil{n.priority=priority}
++		if known{deferIt=!due}
++	}
++	if !deferIt||(a.control!=nil&&a.control.ForceFull){return false}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	n := a.nodes[id]
++	if n == nil { return false }
++	n.reason = "deferred_previous_failure"
++	return true
++}
++
++// Import one fully checked round from the same lab/network. Reports with
++// unidentified input records are allowed only if every identified row was checked.
++// Expired history fails open (all candidates are tested).
++func loadPreviousFailures(dir string, now time.Time) (map[string]struct{}, error) {
++	if dir == "" { return nil, nil }
++	data, err := os.ReadFile(filepath.Join(dir,"status.json"))
++	if err != nil { return nil, err }
++	var s struct {
++		Finished time.Time `json:"finished"`
++		Unique int `json:"unique"`
++		Checked int `json:"checked"`
++		Alive int `json:"alive"`
++	}
++	if err := json.Unmarshal(data,&s); err != nil { return nil, err }
++	if s.Finished.IsZero() || s.Finished.After(now.Add(5*time.Minute)) || s.Unique <= 0 || s.Checked != s.Unique || s.Alive < 0 || s.Alive > s.Checked {
++		return nil, fmt.Errorf("history is not a fully checked identified round")
++	}
++	if now.Sub(s.Finished) > 24*time.Hour { return nil,nil }
++	f,err:=os.Open(filepath.Join(dir,"nodes.csv"))
++	if err!=nil{return nil,err}
++	defer f.Close()
++	r:=csv.NewReader(f)
++	header,err:=r.Read()
++	if err!=nil{return nil,err}
++	if len(header)<8 || strings.TrimPrefix(header[0],"\ufeff")!="config_id" || header[5]!="checked" || header[6]!="alive" || header[7]!="reason" {
++		return nil,fmt.Errorf("invalid history CSV header")
++	}
++	seen:=make(map[string]struct{},s.Unique)
++	failed:=make(map[string]struct{},s.Checked-s.Alive)
++	alive:=0
++	for {
++		row,err:=r.Read()
++		if err==io.EOF{break}
++		if err!=nil{return nil,err}
++		id:=row[0]
++		if _,err:=hex.DecodeString(id); len(id)!=64 || err!=nil || row[5]!="true" { return nil,fmt.Errorf("invalid history row") }
++		if _,ok:=seen[id];ok{return nil,fmt.Errorf("duplicate history ID")}
++		seen[id]=struct{}{}
++		switch row[6] {
++		case "true": alive++
++		case "false":
++			if row[7]=="" || row[7]=="deferred_previous_failure" {return nil,fmt.Errorf("missing historical failure")}
++			failed[id]=struct{}{}
++		default:return nil,fmt.Errorf("invalid history result")
++		}
++	}
++	if len(seen)!=s.Unique || alive!=s.Alive {return nil,fmt.Errorf("history counts mismatch")}
++	return failed,nil
++}
++
++func (a *sourceAudit) probe(p map[string]any, failure string) {
++	id := proxyutils.ConfigID(p)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if n := a.nodes[id]; n != nil { n.checked = true; n.alive = failure == ""; n.reason = failure }
++	if a.store!=nil{if e:=a.store.probe(id,p,failure,time.Now());e!=nil&&a.storeErr==nil{a.storeErr=e}}
++}
++
++func (a *sourceAudit) latency(p map[string]any, d time.Duration) {
++	id := proxyutils.ConfigID(p)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if n := a.nodes[id]; n != nil { n.latency = d.Milliseconds() }
++	if a.store!=nil{if e:=a.store.latency(id,d.Milliseconds());e!=nil&&a.storeErr==nil{a.storeErr=e}}
++}
++
++func (n *auditNode) fast() bool { return n.alive && n.measured && n.speed >= 250 && n.latency <= 1500 }
++
++func auditSpeed(client *http.Client, target string) (int, error) {
++	u, err := url.Parse(target)
++	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil { return 0, fmt.Errorf("invalid HTTPS speed URL") }
++	expected := int64(config.GlobalConfig.DownloadMB) << 20
++	if expected <= 0 || expected > 32<<20 { return 0, fmt.Errorf("invalid speed payload size") }
++	timeout := time.Duration(config.GlobalConfig.DownloadTimeout)*time.Second
++	if timeout <= 0 { timeout = 15*time.Second }
++	c := *client
++	c.Timeout = timeout
++	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	req, err := http.NewRequest(http.MethodGet, target, nil)
++	if err != nil { return 0, err }
++	req.Header.Set("Accept-Encoding", "identity")
++	start := time.Now()
++	resp, err := c.Do(req)
++	if err != nil { return 0, err }
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK { return 0, fmt.Errorf("unexpected speed HTTP status: %d", resp.StatusCode) }
++	if resp.ContentLength >= 0 && resp.ContentLength != expected { return 0, fmt.Errorf("unexpected content length") }
++	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, expected+1))
++	if err != nil || n != expected { return 0, fmt.Errorf("incomplete or unexpected speed payload") }
++	return int(float64(n)/1024/time.Since(start).Seconds()), nil
++}
++
++type auditCounts struct { unique, checked, alive, measured, fast, exclusiveAlive, exclusiveFast int }
++
++func auditSafe(s string) string {
++	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
++	t := strings.TrimSpace(s)
++	if t != "" && strings.ContainsRune("=+-@", rune(t[0])) { return "'"+s }
++	return s
++}
++
++func writeAuditCSV(path string, header []string, emit func(func([]string) error) error) error {
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++	if err != nil { return err }
++	defer f.Close()
++	if _, err := f.WriteString("\ufeff"); err != nil { return err }
++	w := csv.NewWriter(f)
++	if err := w.Write(header); err != nil { return err }
++	err = emit(func(row []string) error {
++		for i := range row { row[i] = auditSafe(row[i]) }
++		return w.Write(row)
++	})
++	w.Flush()
++	if err != nil { return err }
++	if err := w.Error(); err != nil { return err }
++	return f.Close()
++}
++
++func (a *sourceAudit) rememberStoreError(e error){a.mu.Lock();defer a.mu.Unlock();if a.storeErr==nil{a.storeErr=e}}
++func (a *sourceAudit) finish(results []Result, roundErr error) error {
++	if a.store!=nil{defer a.store.close();if e:=a.store.memberships(a.nodes,a.sources);e!=nil&&a.storeErr==nil{a.storeErr=e}}
++	if a.storeErr!=nil{return fmt.Errorf("persistent result storage: %w",a.storeErr)}
++	for _, r := range results {
++		if n := a.nodes[proxyutils.ConfigID(r.Proxy)]; n != nil {
++			n.latency = r.Latency.Milliseconds()
++			n.measured, n.speed = r.SpeedMeasured, r.Speed
++		}
++	}
++	counts := map[string]*auditCounts{}
++	for sid := range a.sources { counts[sid] = &auditCounts{} }
++	ids := make([]string,0,len(a.nodes))
++	checked, alive, measured, fast, deferred := 0,0,0,0,0
++	failures:=map[string]int{}
++	protocols:=map[string]*[3]int{}
++	latencyHistogram:=make([]int,6)
++	sourceStatus:=map[string]int{}
++	parsed:=0
++	for _,s:=range a.sources{sourceStatus[s.status]++;parsed+=s.parsed}
++	for id,n := range a.nodes {
++		ids = append(ids,id)
++		if n.checked { checked++ } else if n.reason=="deferred_previous_failure" { deferred++ }
++		proto:=n.protocol;if proto==""{proto="unknown"}
++		pc:=protocols[proto];if pc==nil{pc=&[3]int{};protocols[proto]=pc}
++		if n.checked{pc[0]++;if !n.alive{failures[n.reason]++}}else if n.reason=="deferred_previous_failure"{pc[2]++}
++		if n.alive { alive++;pc[1]++;idx:=0;for _,v:=range []int64{250,500,1000,2000,5000}{if n.latency>=v{idx++}};latencyHistogram[idx]++ }
++		if n.measured { measured++ }
++		if n.fast() { fast++ }
++		for sid := range n.sources {
++			c := counts[sid]; c.unique++
++			if n.checked { c.checked++ }
++			if n.alive { c.alive++; if len(n.sources)==1 { c.exclusiveAlive++ } }
++			if n.measured { c.measured++ }
++			if n.fast() { c.fast++; if len(n.sources)==1 { c.exclusiveFast++ } }
++		}
++	}
++	sort.Strings(ids)
++	sids := make([]string,0,len(counts))
++	for sid := range counts { sids=append(sids,sid) }
++	sort.Slice(sids,func(i,j int)bool{
++		x,y:=counts[sids[i]],counts[sids[j]]
++		if x.exclusiveFast!=y.exclusiveFast { return x.exclusiveFast>y.exclusiveFast }
++		if x.exclusiveAlive!=y.exclusiveAlive { return x.exclusiveAlive>y.exclusiveAlive }
++		if x.alive!=y.alive { return x.alive>y.alive }
++		return sids[i]<sids[j]
++	})
++	atoi:=strconv.Itoa
++	if err:=writeAuditCSV(filepath.Join(a.dir,"sources.csv"),[]string{"source_id","url","status","parsed","unique","checked","alive","alive_percent","speed_measured","fast","exclusive_alive","exclusive_fast"},func(write func([]string)error)error{
++		for _,sid:=range sids{
++			s,c:=a.sources[sid],counts[sid]
++			pct:=""
++			if c.checked>0 { pct=fmt.Sprintf("%.2f",100*float64(c.alive)/float64(c.checked)) }
++			if err:=write([]string{sid,s.url,s.status,atoi(s.parsed),atoi(c.unique),atoi(c.checked),atoi(c.alive),pct,atoi(c.measured),atoi(c.fast),atoi(c.exclusiveAlive),atoi(c.exclusiveFast)});err!=nil{return err}
++		}
++		return nil
++	});err!=nil{return err}
++	if err:=writeAuditCSV(filepath.Join(a.dir,"nodes.csv"),[]string{"config_id","protocol","transport","server","port","checked","alive","reason","latency_ms","speed_KiB_s","speed_measured","fast","source_count"},func(write func([]string)error)error{
++		for _,id:=range ids{
++			n:=a.nodes[id];lat,speed:="",""
++			if n.alive{lat=strconv.FormatInt(n.latency,10)}
++			if n.measured{speed=atoi(n.speed)}
++			if err:=write([]string{id,n.protocol,n.network,n.server,n.port,strconv.FormatBool(n.checked),strconv.FormatBool(n.alive),n.reason,lat,speed,strconv.FormatBool(n.measured),strconv.FormatBool(n.fast()),atoi(len(n.sources))});err!=nil{return err}
++		}
++		return nil
++	});err!=nil{return err}
++	if err:=writeAuditCSV(filepath.Join(a.dir,"memberships.csv"),[]string{"config_id","source_id"},func(write func([]string)error)error{
++		for _,id:=range ids{for sid:=range a.nodes[id].sources{if err:=write([]string{id,sid});err!=nil{return err}}}
++		return nil
++	});err!=nil{return err}
++	if a.quality != nil {
++		if err := a.writeQuality(results,roundErr==nil && checked+deferred==len(ids)); err != nil { return err }
++	}
++	state:="complete"
++	if roundErr!=nil || checked+deferred!=len(ids) || a.unidentified!=0 { state="incomplete" }
++	data,err:=json.MarshalIndent(map[string]any{"state":state,"started":a.start,"finished":time.Now(),"sources":len(sids),"unique":len(ids),"checked":checked,"deferred_previous_failure":deferred,"alive":alive,"speed_measured":measured,"fast":fast,"unidentified":a.unidentified,"fast_min_KiB_s":250,"fast_max_latency_ms":1500,"parsed":parsed,"failure_reasons":failures,"protocols":protocols,"latency_histogram":latencyHistogram,"source_status":sourceStatus},"","  ")
++	if err!=nil{return err}
++	return os.WriteFile(filepath.Join(a.dir,"status.json"),data,0600)
++}
+diff --git a/app/static/lab.html b/app/static/lab.html
+--- a/app/static/lab.html
++++ b/app/static/lab.html
+@@ -1,91 +1,91 @@
+-<!doctype html>
+-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BlackFire · Proxy Lab</title>
+-<style>
+-:root{color-scheme:dark;--bg:#11151c;--card:#1b222d;--line:#303b4b;--fg:#e9eef6;--mut:#9daec3;--blue:#69a7ff;--green:#4ac9a0;--red:#f28f8f}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}header{position:sticky;top:0;z-index:3;background:#151c26;border-bottom:1px solid var(--line);padding:14px max(18px,calc((100vw - 1320px)/2));display:flex;align-items:center;gap:18px;flex-wrap:wrap}header b{font-size:19px}main{max-width:1320px;margin:auto;padding:20px}a{color:var(--blue)}nav{display:flex;gap:6px;flex-wrap:wrap}button,input,textarea,select{font:inherit;color:var(--fg);background:#131a24;border:1px solid var(--line);border-radius:7px;padding:8px 10px}button{cursor:pointer}button:hover{border-color:var(--blue)}button.primary{background:#245caa;border-color:#356dbd}button.danger{color:var(--red)}button[disabled]{opacity:.5;cursor:not-allowed}button.active{background:#26374e;border-color:#6ba9f7}input,select,textarea{width:100%}input[type=checkbox]{width:auto}textarea{resize:vertical;min-height:70px}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.grow{flex:1;min-width:160px}.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}h1,h2,h3{margin:0 0 12px}h1{font-size:23px}h2{font-size:17px}h3{font-size:15px}.mut{color:var(--mut)}.err{color:var(--red)}.ok{color:var(--green)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.metric{background:#141b25;border-radius:8px;padding:12px}.metric strong{display:block;font-size:25px;font-variant-numeric:tabular-nums}.stage{margin:10px 0}.stage .row{justify-content:space-between}.bar{height:10px;background:#303b4b;border-radius:4px;overflow:hidden;margin:5px 0}.bar i{display:block;height:100%;background:var(--blue)}.bar i.green{background:var(--green)}table{width:100%;border-collapse:collapse;table-layout:auto}td,th{padding:8px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mut);font-size:12px}td.url{overflow-wrap:anywhere;max-width:760px}td.num{white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}.scroll{overflow:auto}.field{display:flex;flex-direction:column;gap:5px;min-width:0}.field span{color:var(--mut);font-size:12px}.hidden{display:none!important}.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}.chart-row{display:grid;grid-template-columns:minmax(100px,200px) 1fr 65px;align-items:center;gap:10px}.plot{height:120px;display:flex;align-items:flex-end;gap:6px;border-bottom:1px solid var(--line);padding:0 4px}.plot div{flex:1;min-width:3px;background:var(--blue);border-radius:3px 3px 0 0}.plot div.good{background:var(--green)}.small{font-size:12px}.status{min-height:24px;margin:8px 0;white-space:pre-wrap}.sticky-save{position:sticky;bottom:0;background:#1b222d;padding:10px;border-top:1px solid var(--line);z-index:2}.targets .grid{grid-template-columns:2fr 1.4fr 1.4fr 100px auto}@media(max-width:700px){main{padding:10px}.targets .grid{grid-template-columns:1fr}.chart-row{grid-template-columns:100px 1fr 45px}header{position:static}.row{align-items:stretch}}
+-
+-:root{--bg:#0b0b0d;--card:#141416;--line:#303034;--fg:#f2f0f2;--mut:#aaa7ae;--blue:#f04455;--green:#58c59a;--red:#ff8790}body{font:15px/1.55 system-ui,sans-serif}header{background:#101012;border-bottom:1px solid #302126;padding:16px max(20px,calc((100vw - 1420px)/2));gap:22px}header b{letter-spacing:1.4px;font-size:18px;white-space:nowrap}header b small{font-size:10px;color:var(--mut);letter-spacing:1.8px;display:block;padding-left:23px}.brand-mark{color:#ef394b;margin-right:5px}nav button{border-color:transparent;background:transparent;color:var(--mut);font-weight:600}button.active{color:#fff;background:#31171c;border-color:#8f2836}button.primary{background:#c92c3d;border-color:#e34757;color:#fff;font-weight:650}button.primary:hover{background:#e53b4c}button,input,textarea,select{background:#0d0d10;border-color:#38383e;min-height:40px}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid #ff6977;outline-offset:2px}button:hover{border-color:#e64a5b}main{max-width:1420px;padding:26px}.panel{border-radius:12px;padding:20px;box-shadow:0 1px 0 #08080a}.metric{background:#101013;border:1px solid #29292e;border-radius:9px;padding:16px}.metric strong{font-size:29px;letter-spacing:-.6px}.metric .mut{font-size:12px}h1{font-size:28px;letter-spacing:-.5px}h2{font-size:17px;letter-spacing:.1px}.grid{gap:14px}.bar{height:9px;background:#303036}.bar i{background:#d44050}.bar i.green{background:#58c59a}.sticky-save{background:#171719;border-color:#4c272c;padding:14px}.plot{height:156px}.plot div.good{background:#d44050}.status:empty{display:none}.status{padding:10px;border-left:3px solid currentColor;background:#171719}.hero{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}.hero p{margin:0;color:var(--mut)}.subtle{font-size:12px;color:var(--mut)}.section-intro{margin:-5px 0 18px;color:var(--mut)}.chart-row{padding:3px 0}.scroll{scrollbar-color:#4a3338 #121214}.grid> .panel{min-width:0}td,th{padding:10px 9px}th{white-space:nowrap}.pill-status{font-size:12px;padding:5px 9px;border:1px solid #493038;border-radius:20px}.table-toolbar{margin-bottom:14px}.kpi-group{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}.stage .row{font-size:13px}.stage .bar+.bar{margin-top:2px;height:5px}.stage{padding-bottom:5px}.note{color:var(--mut);font-size:12px;margin-top:8px}@media(min-width:1050px){header{display:grid;grid-template-columns:235px 1fr auto}nav{gap:8px}#metrics{grid-template-columns:repeat(6,minmax(0,1fr))}}@media(max-width:700px){main{padding:12px}header{padding:12px;gap:8px}header b{font-size:16px}.panel{padding:14px}h1{font-size:23px}.metric strong{font-size:24px}.grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.chart-row{grid-template-columns:minmax(90px,120px) 1fr 38px}.scroll table{min-width:620px}.sticky-save{position:static}}@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+-</style></head><body>
+-<header><b><span class="brand-mark" aria-hidden="true">◆</span> BLACKFIRE <small>PROXY LAB</small></b><nav id="tabs"><button data-tab="dash" class="active">Обзор</button><button data-tab="sources">Источники</button><button data-tab="rules">Правила</button><button data-tab="subscriptions">Подписки</button><button data-tab="nodes">Узлы</button><button data-tab="history">История</button></nav><span id="headerState" class="mut">Не подключено</span></header>
+-<main><section id="login" class="panel"><h2>Подключение к локальному чекеру</h2><div class="row"><input id="key" class="grow" type="password" placeholder="API-ключ" autocomplete="off"><button id="connect" class="primary">Подключить</button></div><p class="mut">Ключ хранится только в памяти страницы. Панель предназначена для локального доступа.</p></section><div id="notice" class="status" role="status"></div>
+-<div id="workspace" class="hidden">
+-<section id="dash"><div class="toolbar"><div class="grow"><h1>Обзор системы</h1><p class="section-intro">Состояние пула, производительность и качество соединений</p></div><button id="start" class="primary">Запустить</button><button id="stop" class="danger">Остановить</button></div><div id="metrics" class="grid panel"></div><div class="panel"><div class="hero"><div><h2>Постоянная база</h2><p id="nextRun">Планировщик выключен</p></div><button id="refreshDB">Обновить данные</button></div><div id="dbMetrics" class="kpi-group"></div><p class="note">Последнее наблюдение не гарантирует текущую доступность. База содержит локальные конфигурации; не публикуй её.</p></div><div class="panel"><h2>Конвейер проверки</h2><div id="stages"></div><div class="mut" id="rate"></div></div><div class="grid"><div class="panel"><h2>Причины отсева качества</h2><div id="failures"></div></div><div class="panel"><h2>Скорость, Мбит/с</h2><div id="speeds"></div><p class="mut small">Только полностью измеренные 5 МиБ.</p></div></div><div class="grid"><div class="panel"><h2>Первичные отказы</h2><div id="primaryFailures"></div></div><div class="panel"><h2>Задержка ответа, мс</h2><div id="latency"></div><p class="mut small">HTTPS-запрос, а не чистый RTT.</p></div></div><div class="grid"><div class="panel"><h2>Страны качественного пула</h2><div id="countriesChart"></div></div><div class="panel"><h2>Группы выхода</h2><div id="egressMetrics" class="kpi-group"></div><div id="asnChart"></div><p class="note">IP и ASN — наблюдения, не количество физических серверов.</p></div></div><div class="grid"><div class="panel"><h2>Контрольные ресурсы</h2><div id="targetChart"></div><p class="note">Только фактически выполненные попытки; ранний отсев уменьшает выборку последующих сайтов.</p></div><div class="panel"><h2>Диагностика качества</h2><div id="detailChart"></div></div></div><div class="panel"><h2>Протоколы · проверено / доступны / отложено</h2><div id="protocols" class="scroll"></div></div><div class="panel"><h2>Вклад источников · последняя завершённая оценка</h2><div id="top" class="scroll"></div></div></section>
+-<section id="sources" class="hidden"><h1>Источники</h1><div class="panel"><div class="row"><label class="field grow"><span>Режим входа</span><select id="mode"><option value="subscriptions">Подписки</option><option value="local">Локальный YAML</option></select></label><span id="sourceCount"></span></div><p id="sourceHelp" class="mut"></p><div class="toolbar"><input id="search" class="grow" placeholder="Поиск по URL"><button id="clearSearch">Сброс</button><button id="prev">Назад</button><span id="page"></span><button id="next">Далее</button></div><div class="scroll"><table><thead><tr><th>URL</th><th></th></tr></thead><tbody id="sourceRows"></tbody></table></div><h3 style="margin-top:16px">Добавить списком</h3><textarea id="bulk" placeholder="Один HTTPS URL на строку"></textarea><div class="toolbar"><button id="addSources">Добавить</button><label>Импорт TXT <input type="file" id="importFile" accept=".txt,.list"></label><button id="removeFiltered" class="danger">Удалить найденные</button></div><p class="mut">Сохранение изменяет список следующего прогона. Удаление не изменяет прошлые отчёты.</p></div><div class="panel"><h2>Полная статистика источников</h2><div class="toolbar"><select id="sourceRun" class="grow"></select><input id="sourceStatsSearch" class="grow" placeholder="Фильтр по адресу"><button id="sourceStatsLoad">Показать</button></div><div id="sourceStats" class="scroll"></div></div></section>
+-<section id="rules" class="hidden"><h1>Правила отбора и нагрузка</h1><p class="section-intro">Параметры фиксируются в начале каждого прогона.</p><div class="panel"><h2>Расписание и история</h2><label><input type="checkbox" id="continuous"> Непрерывная работа</label><div id="scheduleFields" class="grid" style="margin-top:12px"></div><label><input type="checkbox" id="forceFull"> Игнорировать отложенные отказы (полный прогон)</label><p class="note">Новые и ранее доступные узлы проверяются в каждом цикле. Первичные отказы получают возрастающую задержку повторной проверки. При смене сети измени её идентификатор.</p></div><div class="panel"><div class="grid" id="workers"></div><p class="mut">Содержимое и повторные подключения используют отдельный пул. Тесты скачивания делят ограниченный пул скорости.</p></div><div class="panel"><label><input type="checkbox" id="qualityEnabled"> Углублённая проверка качества</label><div id="qualityFields"><div class="grid" id="qualityNumbers"></div><h3 style="margin-top:15px">Контрольные ресурсы</h3><div id="targets" class="targets"></div><button id="addTarget">Добавить ресурс</button><div class="grid" style="margin-top:15px"><label class="field"><span>URL файла 1 МиБ</span><input id="smallURL"></label><label class="field"><span>URL файла 5 МиБ</span><input id="largeURL"></label><label class="field"><span>Второй независимый URL 5 МиБ (необязательно)</span><input id="secondaryURL"></label></div><p class="mut">HTTP 200, полное тело, минимальный размер и маркер или SHA-256. HTTPS 204 строго для первичного и повторных тестов.</p></div></div></section>
+-<section id="subscriptions" class="hidden"><h1>Подписки и публикация</h1><div class="panel"><h2>Именование</h2><label class="field"><span>Шаблон имени</span><input id="template"></label><p class="mut">Поля: {flag}, {country}, {index}, {protocol}, {speed}, {latency}, {id}. Дубликаты имён получают суффикс.</p><div>Пример: <b id="namePreview"></b></div></div><div class="panel"><h2>Global и Preferred</h2><p>Global — весь прошедший качественный пул. Preferred — подмножество по измеренной стране выхода.</p><label class="field"><span>Страны Preferred через запятую (ISO-2)</span><input id="countries"></label><h3 style="margin-top:15px">Дополнительные локальные YAML-подписки</h3><div id="profiles"></div><button id="addProfile">Добавить профиль</button><p class="mut">Пустые страны или протоколы — без ограничения. 0 для задержки — без ограничения. Эти профили пока не публикуются на VPS.</p></div><div class="panel"><h2>Назначение публикации</h2><div class="grid"><label class="field"><span>HTTPS-каталог издателя</span><input id="publishURL" placeholder="https://example.org/aggregate/upload/"></label><label class="field"><span>Имя пользователя</span><input id="publishUser"></label></div><p class="mut" id="secretStatus"></p><div class="row"><select id="publishRun" class="grow"></select><button id="publish" class="danger">Отправить Global / Preferred</button></div><p class="mut">Только явная отправка завершённого непустого результата. Это может заменить рабочую публикацию на VPS.</p></div></section>
+-<section id="nodes" class="hidden"><h1>База узлов</h1><p class="section-intro">Последнее измерение каждого точного идентификатора в выбранной сети.</p><div class="panel"><div class="toolbar table-toolbar"><select id="nodeFilter" class="grow"><option value="quality">Качественные</option><option value="alive">Доступные</option><option value="all">Все</option><option value="failed">Отказы</option></select><input id="nodeSearch" class="grow" placeholder="Сервер, протокол или ID"><button id="nodeLoad" class="primary">Найти</button><button id="nodePrev">Назад</button><span id="nodePage"></span><button id="nodeNext">Далее</button></div><div id="nodeRows" class="scroll"></div></div><div id="nodeDetail" class="panel hidden"><div class="hero"><h2 id="nodeTitle">История узла</h2><button id="closeNode">Закрыть</button></div><div id="nodeKPIs" class="kpi-group"></div><h3 style="margin-top:16px">Последние наблюдения</h3><div id="nodeHistoryPlot"></div><div id="nodeHistoryRows" class="scroll"></div><p class="note">Доля успешных проверок качества и медианная скорость рассчитаны только по текущей политике проверки; показано не более 30 наблюдений.</p></div></section><section id="history" class="hidden"><h1>История прогонов</h1><div class="panel"><h2>Качественные узлы по прогонам</h2><div id="historyPlot" class="plot"></div><p class="mut">Последние завершённые отчёты, слева направо.</p></div><div class="panel scroll"><table><thead><tr><th>Завершён</th><th>Уник.</th><th>Проверено</th><th>Отложено</th><th>Alive</th><th>Quality</th><th>Статус</th></tr></thead><tbody id="historyRows"></tbody></table></div></section>
+-<div class="sticky-save row hidden" id="saveBar"><span class="grow mut">Изменения вступят в силу при следующем запуске проверки.</span><button id="reload">Отменить изменения</button><button id="save" class="primary">Сохранить настройки</button></div></div></main>
+-<script>
+-"use strict";
+-const $=id=>document.getElementById(id);
+-let key="",settings=null,meta=null,stats=null,page=0,tab="dash",timer=null,busy=false,nodeOffset=0,dbLast=0;
+-const number=(v)=>Number(v||0).toLocaleString("ru-RU");
+-const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=String(text);if(cls)n.className=cls;return n};
+-function say(s,error=false){$("notice").textContent=s;$("notice").className="status "+(error?"err":"ok")}
+-async function api(path,method="GET",body){const r=await fetch("/api/"+path,{method,headers:{"X-API-Key":key,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body),cache:"no-store"});let d;try{d=await r.json()}catch{d={error:"HTTP "+r.status}}if(!r.ok)throw Error(d.error||"HTTP "+r.status);return d}
+-const QDEFAULT={targets:[{url:"https://example.com/",marker:"Example Domain",sha256:"",min_bytes:200},{url:"https://www.wikipedia.org/",marker:"Wikipedia",sha256:"",min_bytes:10000},{url:"https://www.rfc-editor.org/rfc/rfc9110.txt",marker:"RFC 9110",sha256:"",min_bytes:100000}],small_url:"https://speed.cloudflare.com/__down?bytes=1048576",large_url:"https://speed.cloudflare.com/__down?bytes=5242880",min_mbps:20,small_min_mbps:0,timeout_seconds:15,repeat_count:2,name_template:"{flag}{country}_{index}",preferred_countries:["EE","FI","LV","LT","SE","NL","CZ","BE"],profiles:[]};
+-function clone(x){return JSON.parse(JSON.stringify(x))}
+-function list(s,upper=false){return s.split(/[\s,]+/).map(x=>upper?x.toUpperCase():x.toLowerCase()).filter(Boolean)}
+-function field(parent,label,value,type="text",handler){let l=node("label",undefined,"field");l.append(node("span",label));let i=node("input");i.type=type;i.value=value??"";if(handler)i.addEventListener("input",()=>handler(type==="number"?Number(i.value):i.value));l.append(i);parent.append(l);return i}
+-function show(t){tab=t;for(const id of ["dash","sources","rules","subscriptions","nodes","history"])$(id).classList.toggle("hidden",id!==t);for(const b of $("tabs").children)b.classList.toggle("active",b.dataset.tab===t);$("saveBar").classList.toggle("hidden",!["sources","rules","subscriptions"].includes(t));if(t==="nodes")loadNodes()}
+-$("tabs").addEventListener("click",e=>{if(e.target.dataset.tab&&settings)show(e.target.dataset.tab)});
+-async function load(){meta=await api("lab/settings");settings=meta.settings;settings.sources=settings.sources||[];settings.quality=settings.quality||null;renderSettings()}
+-$("connect").onclick=async()=>{key=$("key").value;try{await load();$("login").classList.add("hidden");$("workspace").classList.remove("hidden");$("key").value="";show("dash");await poll();if(timer)clearInterval(timer);timer=setInterval(poll,3000);say("Подключено")}catch(e){say(e.message,true)}};
+-$("key").addEventListener("keydown",e=>{if(e.key==="Enter")$("connect").click()});
+-function filtered(){const q=$("search").value.toLowerCase().trim();return settings.sources.map((url,i)=>({url,i})).filter(x=>x.url.toLowerCase().includes(q))}
+-function renderSources(){const all=filtered();const size=50;page=Math.max(0,Math.min(page,Math.ceil(all.length/size)-1));$("sourceCount").textContent=number(settings.sources.length)+" источников";$("page").textContent=(page+1)+" / "+Math.max(1,Math.ceil(all.length/size))+" · найдено "+number(all.length);$("prev").disabled=page===0;$("next").disabled=(page+1)*size>=all.length;const root=$("sourceRows");root.replaceChildren();for(const x of all.slice(page*size,(page+1)*size)){let tr=node("tr"),td=node("td",x.url,"url"),actions=node("td"),edit=node("button","Изменить"),del=node("button","×","danger");edit.onclick=()=>{const v=prompt("HTTPS URL",x.url);if(v!==null&&v.trim()){settings.sources[x.i]=v.trim();settings.sources=[...new Set(settings.sources)];renderSources()}};del.onclick=()=>{settings.sources.splice(x.i,1);renderSources()};actions.append(edit,del);tr.append(td,actions);root.append(tr)}}
+-$("search").oninput=()=>{page=0;renderSources()};$("clearSearch").onclick=()=>{$("search").value="";page=0;renderSources()};$("prev").onclick=()=>{page--;renderSources()};$("next").onclick=()=>{page++;renderSources()};
+-function addSources(s){const rows=s.split(/\r?\n/).map(x=>x.trim()).filter(x=>x&&!x.startsWith("#"));const before=settings.sources.length;settings.sources=[...new Set([...settings.sources,...rows])];renderSources();say("Добавлено "+(settings.sources.length-before)+" URL")}
+-$("addSources").onclick=()=>{addSources($("bulk").value);$("bulk").value=""};$("importFile").onchange=async e=>{const f=e.target.files[0];if(!f)return;if(f.size>8*1024*1024){say("Файл слишком большой",true);return}addSources(await f.text());e.target.value=""};
+-$("removeFiltered").onclick=()=>{const rows=filtered();if(rows.length&&confirm("Удалить "+rows.length+" источников?")){const ids=new Set(rows.map(x=>x.i));settings.sources=settings.sources.filter((_,i)=>!ids.has(i));renderSources()}};
+-function q(){if(!settings.quality)settings.quality=clone(QDEFAULT);return settings.quality}
+-function renderTargets(){const root=$("targets");root.replaceChildren();q().targets.forEach((t,i)=>{const row=node("div",undefined,"grid panel");field(row,"HTTPS URL",t.url,"text",v=>t.url=v);field(row,"Маркер",t.marker,"text",v=>t.marker=v);field(row,"SHA-256 (необязательно)",t.sha256,"text",v=>t.sha256=v);field(row,"Мин. байт",t.min_bytes,"number",v=>t.min_bytes=v);const del=node("button","Удалить","danger");del.onclick=()=>{q().targets.splice(i,1);renderTargets()};row.append(del);root.append(row)})}
+-function renderProfiles(){const root=$("profiles");root.replaceChildren();q().profiles=(q().profiles||[]);q().profiles.forEach((p,i)=>{const row=node("div",undefined,"grid panel");field(row,"Имя файла",p.name,"text",v=>p.name=v);field(row,"Страны",p.countries?.join(", "),"text",v=>p.countries=list(v,true));field(row,"Протоколы",p.protocols?.join(", "),"text",v=>p.protocols=list(v));field(row,"Мин. Мбит/с",p.min_mbps,"number",v=>p.min_mbps=v);field(row,"Макс. мс",p.max_latency_ms,"number",v=>p.max_latency_ms=v);const del=node("button","Удалить","danger");del.onclick=()=>{q().profiles.splice(i,1);renderProfiles()};row.append(del);root.append(row)})}
+-function preview(){let s=$("template").value;const sample={flag:"🇩🇪",country:"DE",index:"1",protocol:"vless",speed:"42.5",latency:"350",id:"0123456789ab"};for(const k in sample)s=s.split("{"+k+"}").join(sample[k]);$("namePreview").textContent=s}
+-function renderSettings(){
+-	const enabled=settings.quality!==null;
+-	$("continuous").checked=!!settings.continuous;$("forceFull").checked=!!settings.force_full;const sf=$("scheduleFields");sf.replaceChildren();for(const [k,l] of [["interval_minutes","Цикл после завершения, мин"],["failure_retry_minutes","Первый повтор отказа, мин"],["failure_max_minutes","Максимум ожидания, мин"]])field(sf,l,settings[k],"number",v=>settings[k]=v);field(sf,"Идентификатор сети",settings.network_id,"text",v=>settings.network_id=v);
+-	$("mode").value=settings.input_mode||"subscriptions";$("mode").options[1].disabled=!meta.local_available;
+-	$("sourceHelp").textContent=(meta.remote_catalogs?"При сохранении управляемый список заменит также автоматические удалённые каталоги ("+meta.remote_catalogs+"). ":"")+"В локальном режиме URL не загружаются.";
+-	renderSources();const workers=$("workers");workers.replaceChildren();
+-	for(const [k,l] of [["alive_workers","Потоки доступности"],["fetch_workers","Потоки получения"],["content_workers","Потоки содержимого"],["speed_workers","Потоки скорости"]])field(workers,l,settings[k],"number",v=>settings[k]=v);
+-	const qq=q();$("qualityEnabled").checked=enabled;$("qualityFields").classList.toggle("hidden",!enabled);
+-	const numbers=$("qualityNumbers");numbers.replaceChildren();
+-	for(const [k,l] of [["min_mbps","Минимум 5 МиБ, Мбит/с"],["small_min_mbps","Минимум 1 МиБ (0 = без отсева)"],["timeout_seconds","Тайм-аут запроса, с"],["repeat_count","Дополнительных 204"]])field(numbers,l,qq[k],"number",v=>qq[k]=v);
+-	renderTargets();$("smallURL").value=qq.small_url;$("largeURL").value=qq.large_url;$("secondaryURL").value=qq.secondary_url||"";$("template").value=qq.name_template;preview();$("countries").value=(qq.preferred_countries||[]).join(", ");renderProfiles();
+-	$("publishURL").value=settings.publish_url||"";$("publishUser").value=settings.publish_user||"subscheck";$("secretStatus").textContent=meta.password_available?"Пароль задан в окружении процесса.":"Для отправки нужно локально задать SUB_CHECK_PUBLISH_PASSWORD до запуска чекера.";
+-}
+-$("mode").onchange=()=>settings.input_mode=$("mode").value;$("qualityEnabled").onchange=()=>{$("qualityFields").classList.toggle("hidden",!$("qualityEnabled").checked)};$("template").oninput=preview;
+-$("addTarget").onclick=()=>{if(q().targets.length<5){q().targets.push({url:"",marker:"",sha256:"",min_bytes:1});renderTargets()}};
+-$("addProfile").onclick=()=>{q().profiles.push({name:"",countries:[],protocols:[],min_mbps:0,max_latency_ms:0});renderProfiles()};
+-$("reload").onclick=async()=>{try{await load();say("Настройки перечитаны")}catch(e){say(e.message,true)}};
+-$("save").onclick=async()=>{try{const qq=q();qq.small_url=$("smallURL").value.trim();qq.large_url=$("largeURL").value.trim();qq.secondary_url=$("secondaryURL").value.trim();settings.continuous=$("continuous").checked;settings.force_full=$("forceFull").checked;qq.name_template=$("template").value;qq.preferred_countries=list($("countries").value,true);settings.publish_url=$("publishURL").value.trim();settings.publish_user=$("publishUser").value.trim();const body=clone(settings);if(!$("qualityEnabled").checked)body.quality=null;const r=await api("lab/settings","POST",body);say(r.message);await load()}catch(e){say(e.message,true)}};
+-function metric(root,label,v){const e=node("div",undefined,"metric");e.append(node("div",label,"mut"),node("strong",number(v)));root.append(e)}
+-function bar(root,label,done,pass,total){const e=node("div",undefined,"stage"),r=node("div",undefined,"row");r.append(node("span",label),node("span",number(done)+" / "+number(total)+" · прошли "+number(pass),"mut"));e.append(r);const b=node("div",undefined,"bar"),i=node("i");i.style.width=Math.min(100,total?done/total*100:0)+"%";b.append(i);e.append(b);const bb=node("div",undefined,"bar"),ii=node("i",undefined,"green");ii.style.width=Math.min(100,total?pass/total*100:0)+"%";bb.append(ii);e.append(bb);root.append(e)}
+-const labels={content_failed:"Содержимое",stability_failed:"Повторные подключения",speed_small_failed:"1 МиБ: ошибка",slow_small:"1 МиБ: медленно",speed_large_failed:"5 МиБ: ошибка",slow:"5 МиБ: медленно",passed:"Прошли",ready_speed:"Незавершено"};
+-function bars(root,items){root.replaceChildren();if(!items.length){root.append(node("p","Нет данных","mut"));return}const max=Math.max(1,...items.map(x=>x[1]));for(const [l,v] of items){const r=node("div",undefined,"chart-row"),b=node("div",undefined,"bar"),i=node("i");i.style.width=v/max*100+"%";b.append(i);r.append(node("span",l),b,node("span",number(v)));root.append(r)}}
+-function renderStats(){if(!stats)return;const p=stats.live||{},runs=stats.runs||[];let m=$("metrics");m.replaceChildren();metric(m,"Разобрано",p.parsed);metric(m,"Уникальных",p.unique);metric(m,"В очереди",p.scheduled);metric(m,"Отложено",Math.max(0,(p.unique||0)-(p.scheduled||0)));metric(m,"Доступны",p.alive_pass);metric(m,"Качественные",p.large_pass);const s=$("stages");s.replaceChildren();for(const [l,d,v,t] of [["Доступность","alive_done","alive_pass","scheduled"],["Содержимое","content_done","content_pass","alive_pass"],["Стабильность","stable_done","stable_pass","content_pass"],["1 МиБ","small_done","small_pass","stable_pass"],["5 МиБ","large_done","large_pass","small_pass"]])bar(s,l,p[d]||0,p[v]||0,p[t]||0);const secs=Math.max(1,Math.floor(Date.now()/1000)-(p.started||0));$("rate").textContent=(stats.checking?"Выполняется":"Нет активной проверки")+(p.started&&stats.checking?" · прошло "+Math.floor(secs/60)+" мин · средняя скорость первичного этапа "+((p.alive_done||0)/secs).toFixed(2)+" узл./с":"");$("start").disabled=stats.checking;$("stop").disabled=!stats.checking;
+-	$("headerState").textContent=stats.checking?"● Проверка выполняется":"● Готов";$("nextRun").textContent=stats.checking?"Текущий цикл выполняется":stats.next_run?"Следующий цикл: "+new Date(stats.next_run*1000).toLocaleString("ru-RU"):"Автоматический цикл не запланирован";
+-	const qrun=runs.find(x=>x.quality&&x.quality.complete),last=qrun?.quality;bars($("failures"),Object.entries(last?.stages||{}).map(([k,v])=>[labels[k]||k,v]));bars($("speeds"),(last?.speed_histogram||[]).map((v,i)=>[["<5","5–10","10–20","20–50","50–100","100+"][i],v]));
+-	bars($("countriesChart"),Object.entries(last?.countries||{}).sort((a,b)=>b[1]-a[1]));const eg=$("egressMetrics");eg.replaceChildren();metric(eg,"Выходных IP",last?.egress_count);metric(eg,"Подтверждены",last?.verified_egress_count);metric(eg,"Входных адресов",last?.entrance_count);bars($("asnChart"),Object.entries(last?.asn_groups||{}).sort((a,b)=>b[1]-a[1]));bars($("detailChart"),Object.entries(last?.failure_details||{}));bars($("targetChart"),Object.entries(last?.target_stats||{}).map(([k,v])=>[new URL(k).hostname+" · "+v[1]+"/"+v[0],v[0]-v[1]]));
+-	const raw=runs.find(x=>x.status?.failure_reasons)?.status||{};
+-	const failureLabels={connection:"Соединение",timeout:"Тайм-аут",tls:"TLS",closed:"Соединение закрыто",invalid_config:"Некорректная конфигурация",http_status:"HTTP-статус"};
+-	bars($("primaryFailures"),Object.entries(raw.failure_reasons||{}).sort((a,b)=>b[1]-a[1]).map(([k,v])=>[failureLabels[k]||k,v]));
+-	bars($("latency"),(raw.latency_histogram||[]).map((v,i)=>[["<250","250–500","500–1000","1000–2000","2000–5000","5000+"][i],v]));
+-	const pr=$("protocols");pr.replaceChildren();const pt=node("table"),ph=node("tr");for(const x of ["Протокол","Проверено","Доступны","Отложено","Доля доступных"])ph.append(node("th",x));pt.append(ph);
+-	for(const [k,v] of Object.entries(raw.protocols||{}).sort((a,b)=>b[1][1]-a[1][1])){const tr=node("tr");tr.append(node("td",k),node("td",number(v[0]),"num"),node("td",number(v[1]),"num"),node("td",number(v[2]),"num"),node("td",v[0]?(100*v[1]/v[0]).toFixed(2)+"%":"—","num"));pt.append(tr)}pr.append(pt);
+-	const top=$("top");top.replaceChildren();const table=node("table"),head=node("tr");for(const x of ["Источник","Уникальных","Проверено","Alive","Quality","Эксклюзивные"])head.append(node("th",x));table.append(head);for(const v of last?.top_sources||[]){const tr=node("tr");tr.append(node("td",v.source,"url"),node("td",v.unique??"—","num"),node("td",v.checked??"—","num"),node("td",v.alive??"—","num"),node("td",v.passed,"num"),node("td",v.exclusive,"num"));table.append(tr)}top.append(table);
+-	const h=$("historyRows");h.replaceChildren();for(const r of runs){const x=r.status||{},tr=node("tr");for(const v of [x.finished?new Date(x.finished).toLocaleString("ru-RU"):r.id,number(x.unique),number(x.checked),number(x.deferred_previous_failure),number(x.alive),r.quality?number(r.quality.quality_passed):"—",x.state||"—"])tr.append(node("td",v));h.append(tr)}const plot=$("historyPlot");plot.replaceChildren();const hq=runs.filter(x=>x.quality?.complete).slice().reverse(),max=Math.max(1,...hq.map(x=>x.quality.quality_passed));for(const x of hq){const d=node("div",undefined,"good");d.style.height=Math.max(1,x.quality.quality_passed/max*100)+"%";d.title=x.id+" · "+x.quality.quality_passed;plot.append(d)}
+-	const sr=$("sourceRun"),old=sr.value;sr.replaceChildren();for(const r of runs){const o=node("option",r.id);o.value=r.id;sr.append(o)}if([...sr.options].some(o=>o.value===old))sr.value=old;
+-	const sel=$("publishRun"),value=sel.value;sel.replaceChildren();for(const x of runs.filter(x=>x.quality?.complete&&x.quality.quality_passed>0)){const o=node("option",x.id+" · "+x.quality.quality_passed);o.value=x.id;sel.append(o)}if([...sel.options].some(o=>o.value===value))sel.value=value;$("publish").disabled=stats.checking||!sel.value;
+-}
+-$("sourceStatsLoad").onclick=async()=>{try{const run=$("sourceRun").value;if(!run)return;const q=$("sourceStatsSearch").value;const d=await api("lab/sources?run="+encodeURIComponent(run)+"&q="+encodeURIComponent(q));const root=$("sourceStats");root.replaceChildren();root.append(node("p","Найдено "+number(d.total)+" · показано до 200","mut"));const t=node("table"),head=node("tr");for(const v of ["URL","Статус","Уник.","Проверено","Alive","Quality","Экскл. quality"])head.append(node("th",v));t.append(head);for(const r of d.rows){const tr=node("tr");for(const [i,v] of [r.url,r.status,r.unique,r.checked,r.alive,r.quality??"—",r.exclusive_quality??"—"].entries())tr.append(node("td",v,i===0?"url":i>1?"num":""));t.append(tr)}root.append(t)}catch(e){say(e.message,true)}};
+-async function poll(){if(busy)return;busy=true;try{stats=await api("lab/stats");renderStats();if(tab==="dash"&&Date.now()-dbLast>30000)await refreshDB()}catch(e){say(e.message,true)}finally{busy=false}}
+-async function refreshDB(){dbLast=Date.now();try{const d=await api("lab/database");const root=$("dbMetrics");root.replaceChildren();metric(root,"Известно",d.known);metric(root,"Последний тест: alive",d.alive);metric(root,"Наблюдений",d.observations);metric(root,"Оценок качества",d.quality_observations);metric(root,"Размер, МиБ",Math.round(d.bytes/1048576))}catch(e){$("dbMetrics").textContent=e.message}}
+-$("refreshDB").onclick=refreshDB;
+-async function loadNodes(){try{const d=await api("lab/nodes?filter="+encodeURIComponent($("nodeFilter").value)+"&q="+encodeURIComponent($("nodeSearch").value)+"&offset="+nodeOffset);const root=$("nodeRows");root.replaceChildren();const t=node("table"),h=node("tr");for(const x of ["Сервер / ID","Протокол","Последняя проверка","Состояние","Мбит/с","Ответ, мс","Страна / ASN",""])h.append(node("th",x));t.append(h);for(const r of d.rows){const tr=node("tr"),s=node("td",r.server,"url");s.append(node("div",r.id.slice(0,12),"mut small"));const q=r.quality||{};tr.append(s,node("td",r.protocol),node("td",new Date(r.checked*1000).toLocaleString("ru-RU")),node("td",q.stage|| (r.alive?"alive":r.reason)),node("td",q.large_mbps?Number(q.large_mbps).toFixed(1):"—","num"),node("td",r.latency_ms||"—","num"),node("td",[q.country,q.asn].filter(Boolean).join(" · ")||"—"));const action=node("td"),b=node("button","История");b.onclick=()=>loadNodeHistory(r);action.append(b);tr.append(action);t.append(tr)}root.append(t);if(!d.rows.length)root.append(node("p","Нет подходящих наблюдений","mut"));$("nodePage").textContent=String(nodeOffset/100+1);$("nodePrev").disabled=nodeOffset===0;$("nodeNext").disabled=d.rows.length<100}catch(e){say(e.message,true)}}
+-async function loadNodeHistory(r){try{const h=await api("lab/node-history?id="+encodeURIComponent(r.id));$("nodeDetail").classList.remove("hidden");$("nodeTitle").textContent="История · "+r.server;const k=$("nodeKPIs");k.replaceChildren();metric(k,"Первичные успехи",h.primary_passed);metric(k,"Первичных тестов",h.primary_samples);metric(k,"Успехи качества",h.quality_passed);metric(k,"Тестов качества",h.quality_samples);metric(k,"Медиана, Мбит/с",Math.round(h.median_mbps*10)/10);const rows=$("nodeHistoryRows");rows.replaceChildren();const t=node("table"),head=node("tr");for(const s of ["Дата","Результат","Мбит/с","Заголовки, мс","Тело, Мбит/с","Причина"])head.append(node("th",s));t.append(head);for(const v of h.rows){const tr=node("tr"),q=v.quality||{};for(const s of [new Date(v.checked*1000).toLocaleString("ru-RU"),labels[q.stage]||q.stage||(v.alive?"alive":v.reason),q.large_mbps?.toFixed(1)||"—",q.header_ms||"—",q.body_mbps?.toFixed(1)||"—",q.failure||v.reason||"—"])tr.append(node("td",s));t.append(tr)}rows.append(t);bars($("nodeHistoryPlot"),h.rows.slice().reverse().filter(v=>v.quality?.large_mbps>0).map(v=>[new Date(v.checked*1000).toLocaleTimeString("ru-RU"),Math.round(v.quality.large_mbps*10)/10]));$("nodeDetail").scrollIntoView({block:"nearest"})}catch(e){say(e.message,true)}}
+-$("closeNode").onclick=()=>$("nodeDetail").classList.add("hidden");
+-$("nodeLoad").onclick=()=>{nodeOffset=0;loadNodes()};$("nodeFilter").onchange=$("nodeLoad").onclick;$("nodePrev").onclick=()=>{nodeOffset=Math.max(0,nodeOffset-100);loadNodes()};$("nodeNext").onclick=()=>{nodeOffset+=100;loadNodes()};
+-$("start").onclick=async()=>{try{await api("trigger-check","POST");await poll()}catch(e){say(e.message,true)}};$("stop").onclick=async()=>{if(confirm("Остановить текущую проверку?"))try{await api("force-close","POST");await poll()}catch(e){say(e.message,true)}};
+-$("publish").onclick=async()=>{const run=$("publishRun").value;if(run&&confirm("Отправить "+run+" на сохранённый VPS? Это заменит действующую публикацию Global/Preferred."))try{const r=await api("lab/publish","POST",{run,confirm:true});say(r.message)}catch(e){say(e.message,true)}};
+-</script></body></html>
++<!doctype html>
++<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BlackFire · Proxy Lab</title>
++<style>
++:root{color-scheme:dark;--bg:#11151c;--card:#1b222d;--line:#303b4b;--fg:#e9eef6;--mut:#9daec3;--blue:#69a7ff;--green:#4ac9a0;--red:#f28f8f}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}header{position:sticky;top:0;z-index:3;background:#151c26;border-bottom:1px solid var(--line);padding:14px max(18px,calc((100vw - 1320px)/2));display:flex;align-items:center;gap:18px;flex-wrap:wrap}header b{font-size:19px}main{max-width:1320px;margin:auto;padding:20px}a{color:var(--blue)}nav{display:flex;gap:6px;flex-wrap:wrap}button,input,textarea,select{font:inherit;color:var(--fg);background:#131a24;border:1px solid var(--line);border-radius:7px;padding:8px 10px}button{cursor:pointer}button:hover{border-color:var(--blue)}button.primary{background:#245caa;border-color:#356dbd}button.danger{color:var(--red)}button[disabled]{opacity:.5;cursor:not-allowed}button.active{background:#26374e;border-color:#6ba9f7}input,select,textarea{width:100%}input[type=checkbox]{width:auto}textarea{resize:vertical;min-height:70px}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.grow{flex:1;min-width:160px}.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}h1,h2,h3{margin:0 0 12px}h1{font-size:23px}h2{font-size:17px}h3{font-size:15px}.mut{color:var(--mut)}.err{color:var(--red)}.ok{color:var(--green)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.metric{background:#141b25;border-radius:8px;padding:12px}.metric strong{display:block;font-size:25px;font-variant-numeric:tabular-nums}.stage{margin:10px 0}.stage .row{justify-content:space-between}.bar{height:10px;background:#303b4b;border-radius:4px;overflow:hidden;margin:5px 0}.bar i{display:block;height:100%;background:var(--blue)}.bar i.green{background:var(--green)}table{width:100%;border-collapse:collapse;table-layout:auto}td,th{padding:8px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mut);font-size:12px}td.url{overflow-wrap:anywhere;max-width:760px}td.num{white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}.scroll{overflow:auto}.field{display:flex;flex-direction:column;gap:5px;min-width:0}.field span{color:var(--mut);font-size:12px}.hidden{display:none!important}.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}.chart-row{display:grid;grid-template-columns:minmax(100px,200px) 1fr 65px;align-items:center;gap:10px}.plot{height:120px;display:flex;align-items:flex-end;gap:6px;border-bottom:1px solid var(--line);padding:0 4px}.plot div{flex:1;min-width:3px;background:var(--blue);border-radius:3px 3px 0 0}.plot div.good{background:var(--green)}.small{font-size:12px}.status{min-height:24px;margin:8px 0;white-space:pre-wrap}.sticky-save{position:sticky;bottom:0;background:#1b222d;padding:10px;border-top:1px solid var(--line);z-index:2}.targets .grid{grid-template-columns:2fr 1.4fr 1.4fr 100px auto}@media(max-width:700px){main{padding:10px}.targets .grid{grid-template-columns:1fr}.chart-row{grid-template-columns:100px 1fr 45px}header{position:static}.row{align-items:stretch}}
++
++:root{--bg:#0b0b0d;--card:#141416;--line:#303034;--fg:#f2f0f2;--mut:#aaa7ae;--blue:#f04455;--green:#58c59a;--red:#ff8790}body{font:15px/1.55 system-ui,sans-serif}header{background:#101012;border-bottom:1px solid #302126;padding:16px max(20px,calc((100vw - 1420px)/2));gap:22px}header b{letter-spacing:1.4px;font-size:18px;white-space:nowrap}header b small{font-size:10px;color:var(--mut);letter-spacing:1.8px;display:block;padding-left:23px}.brand-mark{color:#ef394b;margin-right:5px}nav button{border-color:transparent;background:transparent;color:var(--mut);font-weight:600}button.active{color:#fff;background:#31171c;border-color:#8f2836}button.primary{background:#c92c3d;border-color:#e34757;color:#fff;font-weight:650}button.primary:hover{background:#e53b4c}button,input,textarea,select{background:#0d0d10;border-color:#38383e;min-height:40px}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid #ff6977;outline-offset:2px}button:hover{border-color:#e64a5b}main{max-width:1420px;padding:26px}.panel{border-radius:12px;padding:20px;box-shadow:0 1px 0 #08080a}.metric{background:#101013;border:1px solid #29292e;border-radius:9px;padding:16px}.metric strong{font-size:29px;letter-spacing:-.6px}.metric .mut{font-size:12px}h1{font-size:28px;letter-spacing:-.5px}h2{font-size:17px;letter-spacing:.1px}.grid{gap:14px}.bar{height:9px;background:#303036}.bar i{background:#d44050}.bar i.green{background:#58c59a}.sticky-save{background:#171719;border-color:#4c272c;padding:14px}.plot{height:156px}.plot div.good{background:#d44050}.status:empty{display:none}.status{padding:10px;border-left:3px solid currentColor;background:#171719}.hero{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}.hero p{margin:0;color:var(--mut)}.subtle{font-size:12px;color:var(--mut)}.section-intro{margin:-5px 0 18px;color:var(--mut)}.chart-row{padding:3px 0}.scroll{scrollbar-color:#4a3338 #121214}.grid> .panel{min-width:0}td,th{padding:10px 9px}th{white-space:nowrap}.pill-status{font-size:12px;padding:5px 9px;border:1px solid #493038;border-radius:20px}.table-toolbar{margin-bottom:14px}.kpi-group{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}.stage .row{font-size:13px}.stage .bar+.bar{margin-top:2px;height:5px}.stage{padding-bottom:5px}.note{color:var(--mut);font-size:12px;margin-top:8px}@media(min-width:1050px){header{display:grid;grid-template-columns:235px 1fr auto}nav{gap:8px}#metrics{grid-template-columns:repeat(6,minmax(0,1fr))}}@media(max-width:700px){main{padding:12px}header{padding:12px;gap:8px}header b{font-size:16px}.panel{padding:14px}h1{font-size:23px}.metric strong{font-size:24px}.grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.chart-row{grid-template-columns:minmax(90px,120px) 1fr 38px}.scroll table{min-width:620px}.sticky-save{position:static}}@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
++</style></head><body>
++<header><b><span class="brand-mark" aria-hidden="true">◆</span> BLACKFIRE <small>PROXY LAB</small></b><nav id="tabs"><button data-tab="dash" class="active">Обзор</button><button data-tab="sources">Источники</button><button data-tab="rules">Правила</button><button data-tab="subscriptions">Подписки</button><button data-tab="nodes">Узлы</button><button data-tab="history">История</button></nav><span id="headerState" class="mut">Не подключено</span></header>
++<main><section id="login" class="panel"><h2>Подключение к локальному чекеру</h2><div class="row"><input id="key" class="grow" type="password" placeholder="API-ключ" autocomplete="off"><button id="connect" class="primary">Подключить</button></div><p class="mut">Ключ хранится только в памяти страницы. Панель предназначена для локального доступа.</p></section><div id="notice" class="status" role="status"></div>
++<div id="workspace" class="hidden">
++<section id="dash"><div class="toolbar"><div class="grow"><h1>Обзор системы</h1><p class="section-intro">Состояние пула, производительность и качество соединений</p></div><button id="start" class="primary">Запустить</button><button id="stop" class="danger">Остановить</button></div><div id="metrics" class="grid panel"></div><div class="panel"><div class="hero"><div><h2>Постоянная база</h2><p id="nextRun">Планировщик выключен</p></div><button id="refreshDB">Обновить данные</button></div><div id="dbMetrics" class="kpi-group"></div><p class="note">Последнее наблюдение не гарантирует текущую доступность. База содержит локальные конфигурации; не публикуй её.</p></div><div class="panel"><h2>Конвейер проверки</h2><div id="stages"></div><div class="mut" id="rate"></div></div><div class="grid"><div class="panel"><h2>Причины отсева качества</h2><div id="failures"></div></div><div class="panel"><h2>Скорость, Мбит/с</h2><div id="speeds"></div><p class="mut small">Только полностью измеренные 5 МиБ.</p></div></div><div class="grid"><div class="panel"><h2>Первичные отказы</h2><div id="primaryFailures"></div></div><div class="panel"><h2>Задержка ответа, мс</h2><div id="latency"></div><p class="mut small">HTTPS-запрос, а не чистый RTT.</p></div></div><div class="grid"><div class="panel"><h2>Страны качественного пула</h2><div id="countriesChart"></div></div><div class="panel"><h2>Группы выхода</h2><div id="egressMetrics" class="kpi-group"></div><div id="asnChart"></div><p class="note">IP и ASN — наблюдения, не количество физических серверов.</p></div></div><div class="grid"><div class="panel"><h2>Контрольные ресурсы</h2><div id="targetChart"></div><p class="note">Только фактически выполненные попытки; ранний отсев уменьшает выборку последующих сайтов.</p></div><div class="panel"><h2>Диагностика качества</h2><div id="detailChart"></div></div></div><div class="panel"><h2>Протоколы · проверено / доступны / отложено</h2><div id="protocols" class="scroll"></div></div><div class="panel"><h2>Вклад источников · последняя завершённая оценка</h2><div id="top" class="scroll"></div></div></section>
++<section id="sources" class="hidden"><h1>Источники</h1><div class="panel"><div class="row"><label class="field grow"><span>Режим входа</span><select id="mode"><option value="subscriptions">Подписки</option><option value="local">Локальный YAML</option></select></label><span id="sourceCount"></span></div><p id="sourceHelp" class="mut"></p><div class="toolbar"><input id="search" class="grow" placeholder="Поиск по URL"><button id="clearSearch">Сброс</button><button id="prev">Назад</button><span id="page"></span><button id="next">Далее</button></div><div class="scroll"><table><thead><tr><th>URL</th><th></th></tr></thead><tbody id="sourceRows"></tbody></table></div><h3 style="margin-top:16px">Добавить списком</h3><textarea id="bulk" placeholder="Один HTTPS URL на строку"></textarea><div class="toolbar"><button id="addSources">Добавить</button><label>Импорт TXT <input type="file" id="importFile" accept=".txt,.list"></label><button id="removeFiltered" class="danger">Удалить найденные</button></div><p class="mut">Сохранение изменяет список следующего прогона. Удаление не изменяет прошлые отчёты.</p></div><div class="panel"><h2>Полная статистика источников</h2><div class="toolbar"><select id="sourceRun" class="grow"></select><input id="sourceStatsSearch" class="grow" placeholder="Фильтр по адресу"><button id="sourceStatsLoad">Показать</button></div><div id="sourceStats" class="scroll"></div></div></section>
++<section id="rules" class="hidden"><h1>Правила отбора и нагрузка</h1><p class="section-intro">Параметры фиксируются в начале каждого прогона.</p><div class="panel"><h2>Расписание и история</h2><label><input type="checkbox" id="continuous"> Непрерывная работа</label><div id="scheduleFields" class="grid" style="margin-top:12px"></div><label><input type="checkbox" id="forceFull"> Игнорировать отложенные отказы (полный прогон)</label><p class="note">Новые и ранее доступные узлы проверяются в каждом цикле. Первичные отказы получают возрастающую задержку повторной проверки. При смене сети измени её идентификатор.</p></div><div class="panel"><div class="grid" id="workers"></div><p class="mut">Содержимое и повторные подключения используют отдельный пул. Тесты скачивания делят ограниченный пул скорости.</p></div><div class="panel"><label><input type="checkbox" id="qualityEnabled"> Углублённая проверка качества</label><div id="qualityFields"><div class="grid" id="qualityNumbers"></div><h3 style="margin-top:15px">Контрольные ресурсы</h3><div id="targets" class="targets"></div><button id="addTarget">Добавить ресурс</button><div class="grid" style="margin-top:15px"><label class="field"><span>URL файла 1 МиБ</span><input id="smallURL"></label><label class="field"><span>URL файла 5 МиБ</span><input id="largeURL"></label><label class="field"><span>Второй независимый URL 5 МиБ (необязательно)</span><input id="secondaryURL"></label></div><p class="mut">HTTP 200, полное тело, минимальный размер и маркер или SHA-256. HTTPS 204 строго для первичного и повторных тестов.</p></div></div></section>
++<section id="subscriptions" class="hidden"><h1>Подписки и публикация</h1><div class="panel"><h2>Именование</h2><label class="field"><span>Шаблон имени</span><input id="template"></label><p class="mut">Поля: {flag}, {country}, {index}, {protocol}, {speed}, {latency}, {id}. Дубликаты имён получают суффикс.</p><div>Пример: <b id="namePreview"></b></div></div><div class="panel"><h2>Global и Preferred</h2><p>Global — весь прошедший качественный пул. Preferred — подмножество по измеренной стране выхода.</p><label class="field"><span>Страны Preferred через запятую (ISO-2)</span><input id="countries"></label><h3 style="margin-top:15px">Дополнительные локальные YAML-подписки</h3><div id="profiles"></div><button id="addProfile">Добавить профиль</button><p class="mut">Пустые страны или протоколы — без ограничения. 0 для задержки — без ограничения. Эти профили пока не публикуются на VPS.</p></div><div class="panel"><h2>Назначение публикации</h2><div class="grid"><label class="field"><span>HTTPS-каталог издателя</span><input id="publishURL" placeholder="https://example.org/aggregate/upload/"></label><label class="field"><span>Имя пользователя</span><input id="publishUser"></label></div><p class="mut" id="secretStatus"></p><div class="row"><select id="publishRun" class="grow"></select><button id="publish" class="danger">Отправить Global / Preferred</button></div><p class="mut">Только явная отправка завершённого непустого результата. Это может заменить рабочую публикацию на VPS.</p></div></section>
++<section id="nodes" class="hidden"><h1>База узлов</h1><p class="section-intro">Последнее измерение каждого точного идентификатора в выбранной сети.</p><div class="panel"><div class="toolbar table-toolbar"><select id="nodeFilter" class="grow"><option value="quality">Качественные</option><option value="alive">Доступные</option><option value="all">Все</option><option value="failed">Отказы</option></select><input id="nodeSearch" class="grow" placeholder="Сервер, протокол или ID"><button id="nodeLoad" class="primary">Найти</button><button id="nodePrev">Назад</button><span id="nodePage"></span><button id="nodeNext">Далее</button></div><div id="nodeRows" class="scroll"></div></div><div id="nodeDetail" class="panel hidden"><div class="hero"><h2 id="nodeTitle">История узла</h2><button id="closeNode">Закрыть</button></div><div id="nodeKPIs" class="kpi-group"></div><h3 style="margin-top:16px">Последние наблюдения</h3><div id="nodeHistoryPlot"></div><div id="nodeHistoryRows" class="scroll"></div><p class="note">Доля успешных проверок качества и медианная скорость рассчитаны только по текущей политике проверки; показано не более 30 наблюдений.</p></div></section><section id="history" class="hidden"><h1>История прогонов</h1><div class="panel"><h2>Качественные узлы по прогонам</h2><div id="historyPlot" class="plot"></div><p class="mut">Последние завершённые отчёты, слева направо.</p></div><div class="panel scroll"><table><thead><tr><th>Завершён</th><th>Уник.</th><th>Проверено</th><th>Отложено</th><th>Alive</th><th>Quality</th><th>Статус</th></tr></thead><tbody id="historyRows"></tbody></table></div></section>
++<div class="sticky-save row hidden" id="saveBar"><span class="grow mut">Изменения вступят в силу при следующем запуске проверки.</span><button id="reload">Отменить изменения</button><button id="save" class="primary">Сохранить настройки</button></div></div></main>
++<script>
++"use strict";
++const $=id=>document.getElementById(id);
++let key="",settings=null,meta=null,stats=null,page=0,tab="dash",timer=null,busy=false,nodeOffset=0,dbLast=0;
++const number=(v)=>Number(v||0).toLocaleString("ru-RU");
++const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=String(text);if(cls)n.className=cls;return n};
++function say(s,error=false){$("notice").textContent=s;$("notice").className="status "+(error?"err":"ok")}
++async function api(path,method="GET",body){const r=await fetch("/api/"+path,{method,headers:{"X-API-Key":key,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body),cache:"no-store"});let d;try{d=await r.json()}catch{d={error:"HTTP "+r.status}}if(!r.ok)throw Error(d.error||"HTTP "+r.status);return d}
++const QDEFAULT={targets:[{url:"https://example.com/",marker:"Example Domain",sha256:"",min_bytes:200},{url:"https://www.wikipedia.org/",marker:"Wikipedia",sha256:"",min_bytes:10000},{url:"https://www.rfc-editor.org/rfc/rfc9110.txt",marker:"RFC 9110",sha256:"",min_bytes:100000}],small_url:"https://speed.cloudflare.com/__down?bytes=1048576",large_url:"https://speed.cloudflare.com/__down?bytes=5242880",min_mbps:20,small_min_mbps:0,timeout_seconds:15,repeat_count:2,name_template:"{flag}{country}_{index}",preferred_countries:["EE","FI","LV","LT","SE","NL","CZ","BE"],profiles:[]};
++function clone(x){return JSON.parse(JSON.stringify(x))}
++function list(s,upper=false){return s.split(/[\s,]+/).map(x=>upper?x.toUpperCase():x.toLowerCase()).filter(Boolean)}
++function field(parent,label,value,type="text",handler){let l=node("label",undefined,"field");l.append(node("span",label));let i=node("input");i.type=type;i.value=value??"";if(handler)i.addEventListener("input",()=>handler(type==="number"?Number(i.value):i.value));l.append(i);parent.append(l);return i}
++function show(t){tab=t;for(const id of ["dash","sources","rules","subscriptions","nodes","history"])$(id).classList.toggle("hidden",id!==t);for(const b of $("tabs").children)b.classList.toggle("active",b.dataset.tab===t);$("saveBar").classList.toggle("hidden",!["sources","rules","subscriptions"].includes(t));if(t==="nodes")loadNodes()}
++$("tabs").addEventListener("click",e=>{if(e.target.dataset.tab&&settings)show(e.target.dataset.tab)});
++async function load(){meta=await api("lab/settings");settings=meta.settings;settings.sources=settings.sources||[];settings.quality=settings.quality||null;renderSettings()}
++$("connect").onclick=async()=>{key=$("key").value;try{await load();$("login").classList.add("hidden");$("workspace").classList.remove("hidden");$("key").value="";show("dash");await poll();if(timer)clearInterval(timer);timer=setInterval(poll,3000);say("Подключено")}catch(e){say(e.message,true)}};
++$("key").addEventListener("keydown",e=>{if(e.key==="Enter")$("connect").click()});
++function filtered(){const q=$("search").value.toLowerCase().trim();return settings.sources.map((url,i)=>({url,i})).filter(x=>x.url.toLowerCase().includes(q))}
++function renderSources(){const all=filtered();const size=50;page=Math.max(0,Math.min(page,Math.ceil(all.length/size)-1));$("sourceCount").textContent=number(settings.sources.length)+" источников";$("page").textContent=(page+1)+" / "+Math.max(1,Math.ceil(all.length/size))+" · найдено "+number(all.length);$("prev").disabled=page===0;$("next").disabled=(page+1)*size>=all.length;const root=$("sourceRows");root.replaceChildren();for(const x of all.slice(page*size,(page+1)*size)){let tr=node("tr"),td=node("td",x.url,"url"),actions=node("td"),edit=node("button","Изменить"),del=node("button","×","danger");edit.onclick=()=>{const v=prompt("HTTPS URL",x.url);if(v!==null&&v.trim()){settings.sources[x.i]=v.trim();settings.sources=[...new Set(settings.sources)];renderSources()}};del.onclick=()=>{settings.sources.splice(x.i,1);renderSources()};actions.append(edit,del);tr.append(td,actions);root.append(tr)}}
++$("search").oninput=()=>{page=0;renderSources()};$("clearSearch").onclick=()=>{$("search").value="";page=0;renderSources()};$("prev").onclick=()=>{page--;renderSources()};$("next").onclick=()=>{page++;renderSources()};
++function addSources(s){const rows=s.split(/\r?\n/).map(x=>x.trim()).filter(x=>x&&!x.startsWith("#"));const before=settings.sources.length;settings.sources=[...new Set([...settings.sources,...rows])];renderSources();say("Добавлено "+(settings.sources.length-before)+" URL")}
++$("addSources").onclick=()=>{addSources($("bulk").value);$("bulk").value=""};$("importFile").onchange=async e=>{const f=e.target.files[0];if(!f)return;if(f.size>8*1024*1024){say("Файл слишком большой",true);return}addSources(await f.text());e.target.value=""};
++$("removeFiltered").onclick=()=>{const rows=filtered();if(rows.length&&confirm("Удалить "+rows.length+" источников?")){const ids=new Set(rows.map(x=>x.i));settings.sources=settings.sources.filter((_,i)=>!ids.has(i));renderSources()}};
++function q(){if(!settings.quality)settings.quality=clone(QDEFAULT);return settings.quality}
++function renderTargets(){const root=$("targets");root.replaceChildren();q().targets.forEach((t,i)=>{const row=node("div",undefined,"grid panel");field(row,"HTTPS URL",t.url,"text",v=>t.url=v);field(row,"Маркер",t.marker,"text",v=>t.marker=v);field(row,"SHA-256 (необязательно)",t.sha256,"text",v=>t.sha256=v);field(row,"Мин. байт",t.min_bytes,"number",v=>t.min_bytes=v);const del=node("button","Удалить","danger");del.onclick=()=>{q().targets.splice(i,1);renderTargets()};row.append(del);root.append(row)})}
++function renderProfiles(){const root=$("profiles");root.replaceChildren();q().profiles=(q().profiles||[]);q().profiles.forEach((p,i)=>{const row=node("div",undefined,"grid panel");field(row,"Имя файла",p.name,"text",v=>p.name=v);field(row,"Страны",p.countries?.join(", "),"text",v=>p.countries=list(v,true));field(row,"Протоколы",p.protocols?.join(", "),"text",v=>p.protocols=list(v));field(row,"Мин. Мбит/с",p.min_mbps,"number",v=>p.min_mbps=v);field(row,"Макс. мс",p.max_latency_ms,"number",v=>p.max_latency_ms=v);const del=node("button","Удалить","danger");del.onclick=()=>{q().profiles.splice(i,1);renderProfiles()};row.append(del);root.append(row)})}
++function preview(){let s=$("template").value;const sample={flag:"🇩🇪",country:"DE",index:"1",protocol:"vless",speed:"42.5",latency:"350",id:"0123456789ab"};for(const k in sample)s=s.split("{"+k+"}").join(sample[k]);$("namePreview").textContent=s}
++function renderSettings(){
++	const enabled=settings.quality!==null;
++	$("continuous").checked=!!settings.continuous;$("forceFull").checked=!!settings.force_full;const sf=$("scheduleFields");sf.replaceChildren();for(const [k,l] of [["interval_minutes","Цикл после завершения, мин"],["failure_retry_minutes","Первый повтор отказа, мин"],["failure_max_minutes","Максимум ожидания, мин"]])field(sf,l,settings[k],"number",v=>settings[k]=v);field(sf,"Идентификатор сети",settings.network_id,"text",v=>settings.network_id=v);
++	$("mode").value=settings.input_mode||"subscriptions";$("mode").options[1].disabled=!meta.local_available;
++	$("sourceHelp").textContent=(meta.remote_catalogs?"При сохранении управляемый список заменит также автоматические удалённые каталоги ("+meta.remote_catalogs+"). ":"")+"В локальном режиме URL не загружаются.";
++	renderSources();const workers=$("workers");workers.replaceChildren();
++	for(const [k,l] of [["alive_workers","Потоки доступности"],["fetch_workers","Потоки получения"],["content_workers","Потоки содержимого"],["speed_workers","Потоки скорости"]])field(workers,l,settings[k],"number",v=>settings[k]=v);
++	const qq=q();$("qualityEnabled").checked=enabled;$("qualityFields").classList.toggle("hidden",!enabled);
++	const numbers=$("qualityNumbers");numbers.replaceChildren();
++	for(const [k,l] of [["min_mbps","Минимум 5 МиБ, Мбит/с"],["small_min_mbps","Минимум 1 МиБ (0 = без отсева)"],["timeout_seconds","Тайм-аут запроса, с"],["repeat_count","Дополнительных 204"]])field(numbers,l,qq[k],"number",v=>qq[k]=v);
++	renderTargets();$("smallURL").value=qq.small_url;$("largeURL").value=qq.large_url;$("secondaryURL").value=qq.secondary_url||"";$("template").value=qq.name_template;preview();$("countries").value=(qq.preferred_countries||[]).join(", ");renderProfiles();
++	$("publishURL").value=settings.publish_url||"";$("publishUser").value=settings.publish_user||"subscheck";$("secretStatus").textContent=meta.password_available?"Пароль задан в окружении процесса.":"Для отправки нужно локально задать SUB_CHECK_PUBLISH_PASSWORD до запуска чекера.";
++}
++$("mode").onchange=()=>settings.input_mode=$("mode").value;$("qualityEnabled").onchange=()=>{$("qualityFields").classList.toggle("hidden",!$("qualityEnabled").checked)};$("template").oninput=preview;
++$("addTarget").onclick=()=>{if(q().targets.length<5){q().targets.push({url:"",marker:"",sha256:"",min_bytes:1});renderTargets()}};
++$("addProfile").onclick=()=>{q().profiles.push({name:"",countries:[],protocols:[],min_mbps:0,max_latency_ms:0});renderProfiles()};
++$("reload").onclick=async()=>{try{await load();say("Настройки перечитаны")}catch(e){say(e.message,true)}};
++$("save").onclick=async()=>{try{const qq=q();qq.small_url=$("smallURL").value.trim();qq.large_url=$("largeURL").value.trim();qq.secondary_url=$("secondaryURL").value.trim();settings.continuous=$("continuous").checked;settings.force_full=$("forceFull").checked;qq.name_template=$("template").value;qq.preferred_countries=list($("countries").value,true);settings.publish_url=$("publishURL").value.trim();settings.publish_user=$("publishUser").value.trim();const body=clone(settings);if(!$("qualityEnabled").checked)body.quality=null;const r=await api("lab/settings","POST",body);say(r.message);await load()}catch(e){say(e.message,true)}};
++function metric(root,label,v){const e=node("div",undefined,"metric");e.append(node("div",label,"mut"),node("strong",number(v)));root.append(e)}
++function bar(root,label,done,pass,total){const e=node("div",undefined,"stage"),r=node("div",undefined,"row");r.append(node("span",label),node("span",number(done)+" / "+number(total)+" · прошли "+number(pass),"mut"));e.append(r);const b=node("div",undefined,"bar"),i=node("i");i.style.width=Math.min(100,total?done/total*100:0)+"%";b.append(i);e.append(b);const bb=node("div",undefined,"bar"),ii=node("i",undefined,"green");ii.style.width=Math.min(100,total?pass/total*100:0)+"%";bb.append(ii);e.append(bb);root.append(e)}
++const labels={content_failed:"Содержимое",stability_failed:"Повторные подключения",speed_small_failed:"1 МиБ: ошибка",slow_small:"1 МиБ: медленно",speed_large_failed:"5 МиБ: ошибка",slow:"5 МиБ: медленно",passed:"Прошли",ready_speed:"Незавершено"};
++function bars(root,items){root.replaceChildren();if(!items.length){root.append(node("p","Нет данных","mut"));return}const max=Math.max(1,...items.map(x=>x[1]));for(const [l,v] of items){const r=node("div",undefined,"chart-row"),b=node("div",undefined,"bar"),i=node("i");i.style.width=v/max*100+"%";b.append(i);r.append(node("span",l),b,node("span",number(v)));root.append(r)}}
++function renderStats(){if(!stats)return;const p=stats.live||{},runs=stats.runs||[];let m=$("metrics");m.replaceChildren();metric(m,"Разобрано",p.parsed);metric(m,"Уникальных",p.unique);metric(m,"В очереди",p.scheduled);metric(m,"Отложено",Math.max(0,(p.unique||0)-(p.scheduled||0)));metric(m,"Доступны",p.alive_pass);metric(m,"Качественные",p.large_pass);const s=$("stages");s.replaceChildren();for(const [l,d,v,t] of [["Доступность","alive_done","alive_pass","scheduled"],["Содержимое","content_done","content_pass","alive_pass"],["Стабильность","stable_done","stable_pass","content_pass"],["1 МиБ","small_done","small_pass","stable_pass"],["5 МиБ","large_done","large_pass","small_pass"]])bar(s,l,p[d]||0,p[v]||0,p[t]||0);const secs=Math.max(1,Math.floor(Date.now()/1000)-(p.started||0));$("rate").textContent=(stats.checking?"Выполняется":"Нет активной проверки")+(p.started&&stats.checking?" · прошло "+Math.floor(secs/60)+" мин · средняя скорость первичного этапа "+((p.alive_done||0)/secs).toFixed(2)+" узл./с":"");$("start").disabled=stats.checking;$("stop").disabled=!stats.checking;
++	$("headerState").textContent=stats.checking?"● Проверка выполняется":"● Готов";$("nextRun").textContent=stats.checking?"Текущий цикл выполняется":stats.next_run?"Следующий цикл: "+new Date(stats.next_run*1000).toLocaleString("ru-RU"):"Автоматический цикл не запланирован";
++	const qrun=runs.find(x=>x.quality&&x.quality.complete),last=qrun?.quality;bars($("failures"),Object.entries(last?.stages||{}).map(([k,v])=>[labels[k]||k,v]));bars($("speeds"),(last?.speed_histogram||[]).map((v,i)=>[["<5","5–10","10–20","20–50","50–100","100+"][i],v]));
++	bars($("countriesChart"),Object.entries(last?.countries||{}).sort((a,b)=>b[1]-a[1]));const eg=$("egressMetrics");eg.replaceChildren();metric(eg,"Выходных IP",last?.egress_count);metric(eg,"Подтверждены",last?.verified_egress_count);metric(eg,"Входных адресов",last?.entrance_count);bars($("asnChart"),Object.entries(last?.asn_groups||{}).sort((a,b)=>b[1]-a[1]));bars($("detailChart"),Object.entries(last?.failure_details||{}));bars($("targetChart"),Object.entries(last?.target_stats||{}).map(([k,v])=>[new URL(k).hostname+" · "+v[1]+"/"+v[0],v[0]-v[1]]));
++	const raw=runs.find(x=>x.status?.failure_reasons)?.status||{};
++	const failureLabels={connection:"Соединение",timeout:"Тайм-аут",tls:"TLS",closed:"Соединение закрыто",invalid_config:"Некорректная конфигурация",http_status:"HTTP-статус"};
++	bars($("primaryFailures"),Object.entries(raw.failure_reasons||{}).sort((a,b)=>b[1]-a[1]).map(([k,v])=>[failureLabels[k]||k,v]));
++	bars($("latency"),(raw.latency_histogram||[]).map((v,i)=>[["<250","250–500","500–1000","1000–2000","2000–5000","5000+"][i],v]));
++	const pr=$("protocols");pr.replaceChildren();const pt=node("table"),ph=node("tr");for(const x of ["Протокол","Проверено","Доступны","Отложено","Доля доступных"])ph.append(node("th",x));pt.append(ph);
++	for(const [k,v] of Object.entries(raw.protocols||{}).sort((a,b)=>b[1][1]-a[1][1])){const tr=node("tr");tr.append(node("td",k),node("td",number(v[0]),"num"),node("td",number(v[1]),"num"),node("td",number(v[2]),"num"),node("td",v[0]?(100*v[1]/v[0]).toFixed(2)+"%":"—","num"));pt.append(tr)}pr.append(pt);
++	const top=$("top");top.replaceChildren();const table=node("table"),head=node("tr");for(const x of ["Источник","Уникальных","Проверено","Alive","Quality","Эксклюзивные"])head.append(node("th",x));table.append(head);for(const v of last?.top_sources||[]){const tr=node("tr");tr.append(node("td",v.source,"url"),node("td",v.unique??"—","num"),node("td",v.checked??"—","num"),node("td",v.alive??"—","num"),node("td",v.passed,"num"),node("td",v.exclusive,"num"));table.append(tr)}top.append(table);
++	const h=$("historyRows");h.replaceChildren();for(const r of runs){const x=r.status||{},tr=node("tr");for(const v of [x.finished?new Date(x.finished).toLocaleString("ru-RU"):r.id,number(x.unique),number(x.checked),number(x.deferred_previous_failure),number(x.alive),r.quality?number(r.quality.quality_passed):"—",x.state||"—"])tr.append(node("td",v));h.append(tr)}const plot=$("historyPlot");plot.replaceChildren();const hq=runs.filter(x=>x.quality?.complete).slice().reverse(),max=Math.max(1,...hq.map(x=>x.quality.quality_passed));for(const x of hq){const d=node("div",undefined,"good");d.style.height=Math.max(1,x.quality.quality_passed/max*100)+"%";d.title=x.id+" · "+x.quality.quality_passed;plot.append(d)}
++	const sr=$("sourceRun"),old=sr.value;sr.replaceChildren();for(const r of runs){const o=node("option",r.id);o.value=r.id;sr.append(o)}if([...sr.options].some(o=>o.value===old))sr.value=old;
++	const sel=$("publishRun"),value=sel.value;sel.replaceChildren();for(const x of runs.filter(x=>x.quality?.complete&&x.quality.quality_passed>0)){const o=node("option",x.id+" · "+x.quality.quality_passed);o.value=x.id;sel.append(o)}if([...sel.options].some(o=>o.value===value))sel.value=value;$("publish").disabled=stats.checking||!sel.value;
++}
++$("sourceStatsLoad").onclick=async()=>{try{const run=$("sourceRun").value;if(!run)return;const q=$("sourceStatsSearch").value;const d=await api("lab/sources?run="+encodeURIComponent(run)+"&q="+encodeURIComponent(q));const root=$("sourceStats");root.replaceChildren();root.append(node("p","Найдено "+number(d.total)+" · показано до 200","mut"));const t=node("table"),head=node("tr");for(const v of ["URL","Статус","Уник.","Проверено","Alive","Quality","Экскл. quality"])head.append(node("th",v));t.append(head);for(const r of d.rows){const tr=node("tr");for(const [i,v] of [r.url,r.status,r.unique,r.checked,r.alive,r.quality??"—",r.exclusive_quality??"—"].entries())tr.append(node("td",v,i===0?"url":i>1?"num":""));t.append(tr)}root.append(t)}catch(e){say(e.message,true)}};
++async function poll(){if(busy)return;busy=true;try{stats=await api("lab/stats");renderStats();if(tab==="dash"&&Date.now()-dbLast>30000)await refreshDB()}catch(e){say(e.message,true)}finally{busy=false}}
++async function refreshDB(){dbLast=Date.now();try{const d=await api("lab/database");const root=$("dbMetrics");root.replaceChildren();metric(root,"Проверено в BlackFire",d.known);metric(root,"Импортировано из r8",d.historical);metric(root,"Исторически доступны",d.historical_alive);metric(root,"Последний тест: alive",d.alive);metric(root,"Наблюдений",d.observations);metric(root,"Оценок качества",d.quality_observations);metric(root,"Размер, МиБ",Math.round(d.bytes/1048576));if(d.historical_finished)root.append(node("p","Исторический срез: "+new Date(d.historical_finished*1000).toLocaleString("ru-RU")+" · не свежие наблюдения","note"))}catch(e){$("dbMetrics").textContent=e.message}}
++$("refreshDB").onclick=refreshDB;
++async function loadNodes(){try{const d=await api("lab/nodes?filter="+encodeURIComponent($("nodeFilter").value)+"&q="+encodeURIComponent($("nodeSearch").value)+"&offset="+nodeOffset);const root=$("nodeRows");root.replaceChildren();const t=node("table"),h=node("tr");for(const x of ["Сервер / ID","Протокол","Последняя проверка","Состояние","Мбит/с","Ответ, мс","Страна / ASN",""])h.append(node("th",x));t.append(h);for(const r of d.rows){const tr=node("tr"),s=node("td",r.server,"url");s.append(node("div",r.id.slice(0,12),"mut small"));const q=r.quality||{};tr.append(s,node("td",r.protocol),node("td",new Date(r.checked*1000).toLocaleString("ru-RU")),node("td",q.stage|| (r.alive?"alive":r.reason)),node("td",q.large_mbps?Number(q.large_mbps).toFixed(1):"—","num"),node("td",r.latency_ms||"—","num"),node("td",[q.country,q.asn].filter(Boolean).join(" · ")||"—"));const action=node("td"),b=node("button","История");b.onclick=()=>loadNodeHistory(r);action.append(b);tr.append(action);t.append(tr)}root.append(t);if(!d.rows.length)root.append(node("p","Нет подходящих наблюдений","mut"));$("nodePage").textContent=String(nodeOffset/100+1);$("nodePrev").disabled=nodeOffset===0;$("nodeNext").disabled=d.rows.length<100}catch(e){say(e.message,true)}}
++async function loadNodeHistory(r){try{const h=await api("lab/node-history?id="+encodeURIComponent(r.id));$("nodeDetail").classList.remove("hidden");$("nodeTitle").textContent="История · "+r.server;const k=$("nodeKPIs");k.replaceChildren();metric(k,"Первичные успехи",h.primary_passed);metric(k,"Первичных тестов",h.primary_samples);metric(k,"Успехи качества",h.quality_passed);metric(k,"Тестов качества",h.quality_samples);metric(k,"Медиана, Мбит/с",Math.round(h.median_mbps*10)/10);const rows=$("nodeHistoryRows");rows.replaceChildren();const t=node("table"),head=node("tr");for(const s of ["Дата","Результат","Мбит/с","Заголовки, мс","Тело, Мбит/с","Причина"])head.append(node("th",s));t.append(head);for(const v of h.rows){const tr=node("tr"),q=v.quality||{};for(const s of [new Date(v.checked*1000).toLocaleString("ru-RU"),labels[q.stage]||q.stage||(v.alive?"alive":v.reason),q.large_mbps?.toFixed(1)||"—",q.header_ms||"—",q.body_mbps?.toFixed(1)||"—",q.failure||v.reason||"—"])tr.append(node("td",s));t.append(tr)}rows.append(t);bars($("nodeHistoryPlot"),h.rows.slice().reverse().filter(v=>v.quality?.large_mbps>0).map(v=>[new Date(v.checked*1000).toLocaleTimeString("ru-RU"),Math.round(v.quality.large_mbps*10)/10]));$("nodeDetail").scrollIntoView({block:"nearest"})}catch(e){say(e.message,true)}}
++$("closeNode").onclick=()=>$("nodeDetail").classList.add("hidden");
++$("nodeLoad").onclick=()=>{nodeOffset=0;loadNodes()};$("nodeFilter").onchange=$("nodeLoad").onclick;$("nodePrev").onclick=()=>{nodeOffset=Math.max(0,nodeOffset-100);loadNodes()};$("nodeNext").onclick=()=>{nodeOffset+=100;loadNodes()};
++$("start").onclick=async()=>{try{await api("trigger-check","POST");await poll()}catch(e){say(e.message,true)}};$("stop").onclick=async()=>{if(confirm("Остановить текущую проверку?"))try{await api("force-close","POST");await poll()}catch(e){say(e.message,true)}};
++$("publish").onclick=async()=>{const run=$("publishRun").value;if(run&&confirm("Отправить "+run+" на сохранённый VPS? Это заменит действующую публикацию Global/Preferred."))try{const r=await api("lab/publish","POST",{run,confirm:true});say(r.message)}catch(e){say(e.message,true)}};
++</script></body></html>
+diff --git a/check/lab_legacy.go b/check/lab_legacy.go
+new file mode 100644
+--- /dev/null
++++ b/check/lab_legacy.go
+@@ -0,0 +1,79 @@
++package check
++
++import (
++	"crypto/sha256"
++	"database/sql"
++	"encoding/csv"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// The r8 audit predates strict HTTP 204. Preserve its metadata separately;
++// never count its observations as contemporary strict quality measurements.
++func (s *labStore) legacyClassify(id string, now time.Time)(bool,bool,uint8,error){
++	var alive int;var finished int64
++	e:=s.db.QueryRow("SELECT n.alive,i.finished FROM legacy_nodes n JOIN legacy_imports i ON i.scope=n.scope WHERE n.scope=? AND n.id=?",s.scope,id).Scan(&alive,&finished)
++	if e==sql.ErrNoRows{return true,false,0,nil};if e!=nil{return true,false,0,e}
++	if alive!=0{return true,true,1,nil}
++	// An explicitly imported failure in the same network is a temporary hint.
++	// Use the original finish time, never the time of import.
++	t:=time.Unix(finished,0)
++	if t.After(now)||now.Sub(t)>=24*time.Hour{return true,true,0,nil}
++	return false,true,0,nil
++}
++func validLegacyID(id string,n int)bool{_,e:=hex.DecodeString(id);return len(id)==n&&e==nil}
++func legacyCSV(dir,name string,header []string,fn func([]string)error)error{
++	f,e:=os.Open(filepath.Join(dir,name));if e!=nil{return e};defer f.Close()
++	r:=csv.NewReader(f);h,e:=r.Read();if e!=nil{return e};h[0]=strings.TrimPrefix(h[0],"\ufeff")
++	if len(h)!=len(header){return fmt.Errorf("%s: invalid columns",name)}
++	for i,x:=range header{if h[i]!=x{return fmt.Errorf("%s: unexpected column %d",name,i+1)}}
++	for {row,e:=r.Read();if e==io.EOF{return nil};if e!=nil{return e};if e=fn(row);e!=nil{return e}}
++}
++func (s *labStore)importLegacy(dir string,now time.Time)error{
++	raw,e:=os.ReadFile(filepath.Join(dir,"status.json"));if e!=nil{return e}
++	var meta struct{Finished time.Time `json:"finished"`;Unique int `json:"unique"`;Checked int `json:"checked"`;Alive int `json:"alive"`;Sources int `json:"sources"`}
++	if e=json.Unmarshal(raw,&meta);e!=nil{return e}
++	if meta.Finished.IsZero()||meta.Finished.After(now.Add(time.Minute))||meta.Unique<=0||meta.Unique!=meta.Checked||meta.Alive<0||meta.Alive>meta.Unique||meta.Sources<=0{return fmt.Errorf("invalid legacy status")}
++	sum:=sha256.Sum256(raw);digest:=hex.EncodeToString(sum[:])
++	var old string;var oldFinished int64
++	e=s.db.QueryRow("SELECT digest,finished FROM legacy_imports WHERE scope=?",s.scope).Scan(&old,&oldFinished)
++	if e==nil{
++		if old==digest{return nil}
++		if oldFinished>=meta.Finished.Unix(){return fmt.Errorf("older or conflicting historical import")}
++	}else if e!=sql.ErrNoRows{return e}
++	tx,e:=s.db.Begin();if e!=nil{return e};defer tx.Rollback()
++	for _,table:=range []string{"legacy_nodes","legacy_sources","legacy_memberships","legacy_imports"}{if _,e=tx.Exec("DELETE FROM "+table+" WHERE scope=?",s.scope);e!=nil{return e}}
++	nodes,e:=tx.Prepare("INSERT INTO legacy_nodes VALUES(?,?,?,?,?,?,?,?)");if e!=nil{return e};defer nodes.Close()
++	seen:=make(map[string]bool,meta.Unique);alive:=0
++	e=legacyCSV(dir,"nodes.csv",[]string{"config_id","protocol","transport","server","port","checked","alive","reason","latency_ms","speed_KiB_s","speed_measured","fast","source_count"},func(r []string)error{
++		if !validLegacyID(r[0],64)||r[5]!="true"||seen[r[0]]{return fmt.Errorf("invalid or duplicate node")}
++		a:=0
++		switch r[6]{case "true":a=1;alive++;case "false":if r[7]==""||r[7]=="deferred_previous_failure"{return fmt.Errorf("invalid failure")};default:return fmt.Errorf("invalid alive value")}
++		lat:=int64(0);if r[8]!=""{v,err:=strconv.ParseInt(r[8],10,64);if err!=nil||v<0{return fmt.Errorf("invalid latency")};lat=v}
++		seen[r[0]]=true
++		_,err:=nodes.Exec(s.scope,r[0],r[1],r[3],r[4],a,r[7],lat);return err
++	});if e!=nil{return e}
++	if len(seen)!=meta.Unique||alive!=meta.Alive{return fmt.Errorf("legacy node totals mismatch")}
++	src,e:=tx.Prepare("INSERT INTO legacy_sources VALUES(?,?,?,?,?)");if e!=nil{return e};defer src.Close()
++	sources:=map[string]bool{}
++	e=legacyCSV(dir,"sources.csv",[]string{"source_id","url","status","parsed","unique","checked","alive","alive_percent","speed_measured","fast","exclusive_alive","exclusive_fast"},func(r []string)error{
++		if !validLegacyID(r[0],24)||sources[r[0]]{return fmt.Errorf("invalid or duplicate source")}
++		parsed,err:=strconv.Atoi(r[3]);if err!=nil||parsed<0{return fmt.Errorf("invalid parsed count")}
++		sources[r[0]]=true;_,err=src.Exec(s.scope,r[0],r[1],r[2],parsed);return err
++	});if e!=nil{return e}
++	if len(sources)!=meta.Sources{return fmt.Errorf("legacy source totals mismatch")}
++	m,e:=tx.Prepare("INSERT INTO legacy_memberships VALUES(?,?,?)");if e!=nil{return e};defer m.Close()
++	e=legacyCSV(dir,"memberships.csv",[]string{"config_id","source_id"},func(r []string)error{
++		if !seen[r[0]]||!sources[r[1]]{return fmt.Errorf("orphan historical membership")}
++		_,err:=m.Exec(s.scope,r[0],r[1]);return err
++	});if e!=nil{return e}
++	if _,e=tx.Exec("INSERT INTO legacy_imports VALUES(?,?,?,?,?)",s.scope,digest,meta.Finished.Unix(),meta.Unique,meta.Alive);e!=nil{return e}
++	return tx.Commit()
++}
+diff --git a/check/lab_legacy_test.go b/check/lab_legacy_test.go
+new file mode 100644
+--- /dev/null
++++ b/check/lab_legacy_test.go
+@@ -0,0 +1,23 @@
++package check
++
++import("testing";"os";"path/filepath";"strings";"time";"encoding/json")
++func TestLegacyImport(t *testing.T){
++	dir:=t.TempDir();c:=&LabControl{NetworkID:"test",FailureRetryMinutes:60,FailureMaxMinutes:1440}
++	s,e:=openLabStore(dir,c,"run-test");if e!=nil{t.Fatal(e)};defer s.close()
++	now:=time.Now();a,b:=strings.Repeat("a",64),strings.Repeat("b",64);sid:=strings.Repeat("c",24)
++	status,_:=json.Marshal(map[string]any{"finished":now.Add(-time.Hour),"unique":2,"checked":2,"alive":1,"sources":1})
++	for name,data:=range map[string]string{
++		"status.json":string(status),
++		"nodes.csv":"config_id,protocol,transport,server,port,checked,alive,reason,latency_ms,speed_KiB_s,speed_measured,fast,source_count\n"+a+",vless,,example.com,443,true,false,timeout,,,false,false,1\n"+b+",vless,,example.net,443,true,true,,100,,false,false,1\n",
++		"sources.csv":"source_id,url,status,parsed,unique,checked,alive,alive_percent,speed_measured,fast,exclusive_alive,exclusive_fast\n"+sid+",https://example.com,ok,2,2,2,1,50,0,0,1,0\n",
++		"memberships.csv":"config_id,source_id\n"+a+","+sid+"\n"+b+","+sid+"\n",
++	}{if e=os.WriteFile(filepath.Join(dir,name),[]byte(data),0600);e!=nil{t.Fatal(e)}}
++	if e=s.importLegacy(dir,now);e!=nil{t.Fatal(e)}
++	if e=s.importLegacy(dir,now);e!=nil{t.Fatal("repeat",e)}
++	if due,known,_,e:=s.classify(a,now);e!=nil||due||!known{t.Fatalf("old fail: %v %v %v",due,known,e)}
++	if due,_,_,e:=s.classify(a,now.Add(25*time.Hour));e!=nil||!due{t.Fatal("old failure must expire")}
++	if due,_,p,e:=s.classify(b,now);e!=nil||!due||p!=1{t.Fatal("old success must be rechecked")}
++	if e=s.probe(a,map[string]any{"server":"example.com"},"",now);e!=nil{t.Fatal(e)}
++	if due,_,_,e:=s.classify(a,now);e!=nil||!due{t.Fatal("fresh result must override imported hint")}
++	x,e:=ReadLabDBStats(dir,c);if e!=nil||x.Historical!=2||x.HistoricalAlive!=1||x.Known!=1||x.Observations!=1{t.Fatalf("%+v %v",x,e)}
++}
