@@ -32,6 +32,7 @@ jobs:
             git -C "$work" apply "$p"
           done
           cd "$work"
+          gofmt -w check/lab*.go check/quality*.go app/lab_control.go
           go get modernc.org/sqlite@v1.39.1
           go mod download
           go mod verify
@@ -51,9 +52,18 @@ jobs:
     needs: build
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/download-artifact@v4
         with:
           name: subs-check-windows-lab
+          path: lab
       - name: Smoke test
         shell: pwsh
-        run: .\subs-check.exe -h
+        run: .\lab\subs-check.exe -h
+      - name: Browser integration smoke
+        shell: pwsh
+        run: |
+          npm install --no-save --ignore-scripts playwright@1.55.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node packages/subs-check/tests/lab-browser-smoke.cjs .\lab\subs-check.exe
+          exit $LASTEXITCODE
